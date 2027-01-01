@@ -59,6 +59,22 @@ opened from the popup.
 The API key and secret are stored unencrypted on this computer using
 `chrome.storage.local`.
 
+## Daily Kite login
+
+Log in to Kite each trading day from the popup, Dashboard, Settings, or
+connecting page. The session ends at 6:00 AM IST, when the next daily session
+begins. After expiry, log in again.
+
+- **API key invalid:** close the Kite tab and check your API key in Settings.
+- **Wrong secret:** enter both API key and secret again in Settings.
+- **Cancelled:** press Login to try again.
+- **Timeout:** login took too long; press Login to try again.
+- **Network:** check your internet connection and try again.
+- **Login rejected:** Kite did not complete login; try again.
+- **State mismatch:** press Login to start a fresh verified login.
+- **Token expired:** log in again.
+- **Unknown:** try again; if it repeats, check Settings and reload the extension.
+
 ## Reload after changes
 
 - After source or page changes, run `npm run build` or keep `npm run dev`

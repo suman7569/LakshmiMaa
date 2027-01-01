@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { AppRequest, AppResponse } from "../shared/types";
+import { KiteStatusPanel } from "../shared/ui/KiteStatusPanel";
 
 type WorkerStatus = "loading" | "ready" | "error";
 
@@ -56,6 +57,8 @@ export function Popup() {
         <h1>{manifest.name}</h1>
         <p>Version {manifest.version}</p>
       </section>
+
+      <KiteStatusPanel />
 
       <section className="worker-card" aria-live="polite">
         <span className={`status-dot status-${status}`} />
