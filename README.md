@@ -5,7 +5,7 @@ Vite, Vitest, ESLint, and Prettier.
 
 ## Setup
 
-1. Install the pinned Node version from `.nvmrc` (currently Node 22.23.5).
+1. Install the pinned Node version from `.nvmrc` (currently Node 26.15.1).
 2. Run `npm ci`.
 3. Run `npm run dev` to create `dist/` and rebuild on source changes.
 
@@ -50,7 +50,7 @@ opened from the popup.
 
 - After source or page changes, run `npm run build` or keep `npm run dev`
   running, then click the extension's reload button on `chrome://extensions`.
-- - After a manifest change, run `npm run build`, then reload the extension from
+- After a manifest change, run `npm run build`, then reload the extension from
   `chrome://extensions`.
 - After worker changes, reload the extension, then reopen the popup.
 - If a watch build is running, wait for it to finish before reloading.
