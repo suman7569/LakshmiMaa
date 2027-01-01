@@ -5,7 +5,7 @@ Vite, Vitest, ESLint, and Prettier.
 
 ## Setup
 
-1. Install the pinned Node version from `.nvmrc` (currently Node 22.23.5).
+1. Install the pinned Node version from `.nvmrc` (currently Node 26.15.1).
 2. Run `npm ci`.
 3. Run `npm run dev` to create `dist/` and rebuild on source changes.
 
@@ -46,11 +46,24 @@ server because extension pages and the service worker are loaded from `dist/`.
 The popup action opens the popup. Settings is the options page. Dashboard is
 opened from the popup.
 
+## Kite Connect keys
+
+1. Create a Kite Connect app at
+   [developers.kite.trade](https://developers.kite.trade).
+2. Add this exact redirect URL to the app:
+   `http://127.0.0.1:5210/kite/callback`
+3. Open Settings in the extension and save the app API key and API secret.
+4. After saving, the full secret is not shown again. Use Replace to enter new
+   values or Delete to remove the saved keys.
+
+The API key and secret are stored unencrypted on this computer using
+`chrome.storage.local`.
+
 ## Reload after changes
 
 - After source or page changes, run `npm run build` or keep `npm run dev`
   running, then click the extension's reload button on `chrome://extensions`.
-- - After a manifest change, run `npm run build`, then reload the extension from
+- After a manifest change, run `npm run build`, then reload the extension from
   `chrome://extensions`.
 - After worker changes, reload the extension, then reopen the popup.
 - If a watch build is running, wait for it to finish before reloading.

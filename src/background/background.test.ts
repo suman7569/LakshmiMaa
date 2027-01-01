@@ -7,6 +7,7 @@ type MessageListener = (
 ) => void | boolean;
 
 let listener: MessageListener | undefined;
+const setAccessLevel = vi.fn(() => Promise.resolve());
 
 beforeEach(() => {
   listener = undefined;
@@ -20,10 +21,22 @@ beforeEach(() => {
         },
       },
     },
+    storage: {
+      local: {
+        setAccessLevel,
+      },
+    },
   });
+  setAccessLevel.mockClear();
 });
 
 describe("background worker", () => {
+  it("requests trusted-context storage access at worker start", async () => {
+    await import("./background");
+    expect(setAccessLevel).toHaveBeenCalledWith({
+      accessLevel: "TRUSTED_CONTEXTS",
+    });
+  });
   it("responds to PING with PONG and the manifest version", async () => {
     await import("./background");
     const sendResponse = vi.fn();

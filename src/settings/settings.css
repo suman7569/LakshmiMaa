@@ -1,0 +1,68 @@
+.settings-section {
+  max-width: 660px;
+  margin-top: 24px;
+}
+
+.settings-section h2 {
+  color: #1f4d38;
+}
+
+.storage-note {
+  padding: 12px;
+  border-left: 4px solid #daae3d;
+  background: rgba(218, 174, 61, 0.12);
+}
+
+.settings-section label,
+.settings-section dt {
+  display: block;
+  margin-top: 18px;
+  font-weight: 700;
+}
+
+.settings-section input {
+  width: 100%;
+  margin-top: 6px;
+  padding: 10px;
+  border: 1px solid #829087;
+  border-radius: 8px;
+  background: #fff;
+}
+
+.settings-section button {
+  padding: 9px 14px;
+  border: 0;
+  border-radius: 8px;
+  color: #fff;
+  background: #1f4d38;
+  cursor: pointer;
+}
+
+.copy-row,
+.button-row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  margin-top: 10px;
+}
+
+.copy-row input {
+  margin-top: 0;
+}
+
+.saved-label {
+  color: #1f4d38;
+  font-weight: 700;
+}
+
+.settings-section dd {
+  margin: 4px 0 0;
+  font-family: monospace;
+}
+
+.delete-confirm {
+  margin-top: 18px;
+  padding: 16px;
+  border: 1px solid #b84d3f;
+  border-radius: 10px;
+}

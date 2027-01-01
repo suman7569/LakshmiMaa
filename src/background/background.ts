@@ -1,5 +1,9 @@
 import type { AppRequest, AppResponse } from "../shared/types";
 
+void chrome.storage.local
+  .setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" })
+  .catch(() => undefined);
+
 chrome.runtime.onMessage.addListener(
   (message: unknown, _sender, sendResponse) => {
     if (!isPing(message)) {
