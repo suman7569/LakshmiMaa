@@ -1,0 +1,73 @@
+.popup-shell {
+  width: 340px;
+  min-height: 390px;
+  padding: 24px;
+  background:
+    linear-gradient(145deg, rgba(218, 174, 61, 0.12), transparent 42%), #f4f1e8;
+}
+
+.brand h1 {
+  margin: 4px 0 8px;
+  color: #1f4d38;
+  font-size: 2rem;
+}
+
+.brand p {
+  margin: 0;
+  color: #536057;
+}
+
+.eyebrow {
+  color: #9a6d12 !important;
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.worker-card {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 10px;
+  margin: 24px 0;
+  padding: 16px;
+  border: 1px solid rgba(31, 77, 56, 0.14);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.72);
+}
+
+.worker-card p {
+  margin: 0;
+}
+
+.status-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #d0b26b;
+}
+
+.status-ready {
+  background: #2f8057;
+}
+
+.status-error {
+  background: #b84d3f;
+}
+
+.worker-card button,
+nav button {
+  border: 0;
+  border-radius: 9px;
+  padding: 8px 12px;
+  color: #fff;
+  background: #1f4d38;
+  cursor: pointer;
+}
+
+nav {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
