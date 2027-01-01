@@ -25,6 +25,20 @@ beforeEach(() => {
       local: {
         setAccessLevel,
       },
+      onChanged: {
+        addListener: vi.fn(),
+      },
+      session: {
+        remove: vi.fn(),
+      },
+    },
+    tabs: {
+      onUpdated: {
+        addListener: vi.fn(),
+      },
+      onRemoved: {
+        addListener: vi.fn(),
+      },
     },
   });
   setAccessLevel.mockClear();

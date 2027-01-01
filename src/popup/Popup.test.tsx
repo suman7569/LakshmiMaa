@@ -15,6 +15,12 @@ beforeEach(() => {
     tabs: {
       create: vi.fn(),
     },
+    storage: {
+      onChanged: {
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+      },
+    },
   });
   sendMessage.mockReset();
 });
@@ -49,18 +55,30 @@ describe("Popup", () => {
   });
 
   it("shows error when messaging fails and Retry requests again", async () => {
-    sendMessage
-      .mockRejectedValueOnce(new Error("No receiver"))
-      .mockResolvedValueOnce({
-        type: "PONG",
-        version: "0.1.0",
-      });
+    let pingCalls = 0;
+    sendMessage.mockImplementation((request: { type: string }) => {
+      if (request.type === "KITE_GET_STATUS") {
+        return Promise.resolve({
+          type: "KITE_STATUS",
+          status: { state: "noKeys" },
+        });
+      }
+      pingCalls += 1;
+      if (pingCalls === 1) {
+        return Promise.reject(new Error("No receiver"));
+      }
+      return Promise.resolve({ type: "PONG", version: "0.1.0" });
+    });
     render(<Popup />);
 
     expect(await screen.findByText("Worker unavailable")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
 
     expect(await screen.findByText("Worker ready")).toBeInTheDocument();
-    expect(sendMessage).toHaveBeenCalledTimes(2);
+    expect(
+      sendMessage.mock.calls.filter(
+        ([request]) => (request as { type: string }).type === "PING",
+      ),
+    ).toHaveLength(2);
   });
 });

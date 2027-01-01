@@ -37,6 +37,7 @@ export default defineConfig({
         popup: resolve(rootDir, "popup.html"),
         dashboard: resolve(rootDir, "dashboard.html"),
         settings: resolve(rootDir, "settings.html"),
+        connecting: resolve(rootDir, "connecting.html"),
       },
       output: {
         entryFileNames: "[name].js",
