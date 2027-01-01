@@ -8,6 +8,8 @@ import type {
   PendingLogin,
 } from "../shared/types/kite";
 
+z.config({ jitless: true });
+
 const FIVE_MINUTES = 5 * 60 * 1000;
 const FETCH_TIMEOUT = 15_000;
 const LOGIN_URL = "https://kite.zerodha.com/connect/login";
@@ -56,16 +58,12 @@ const statusSchema = z.union([
     })
     .strict(),
 ]);
-const tokenResponseSchema = z
-  .object({
-    data: z
-      .object({
-        access_token: z.string(),
-        user_id: z.string(),
-      })
-      .strict(),
-  })
-  .strict();
+const tokenResponseSchema = z.object({
+  data: z.object({
+    access_token: z.string(),
+    user_id: z.string(),
+  }),
+});
 
 let queue: Promise<void> = Promise.resolve();
 let exchangeRunning = false;
@@ -100,7 +98,14 @@ export function startLogin(): Promise<void> {
     };
     await chrome.storage.session.set({ pendingLogin });
     await setStatus({ state: "connecting" });
-    const tab = await chrome.tabs.create({ url });
+    let tab: chrome.tabs.Tab;
+    try {
+      tab = await chrome.tabs.create({ url });
+    } catch {
+      await chrome.storage.session.remove("pendingLogin");
+      await setStatus({ state: "error", code: "unknown" });
+      return;
+    }
     if (tab.id === undefined) {
       await chrome.storage.session.remove("pendingLogin");
       await setStatus({ state: "error", code: "unknown" });
@@ -148,8 +153,8 @@ export async function getStatus(): Promise<KiteStatus> {
   }
   const session = await readSession();
   if (session && session.expiresAt <= Date.now()) {
-    await chrome.storage.local.remove("kiteSession");
     await setStatus({ state: "loginNeeded", expired: true });
+    await chrome.storage.local.remove("kiteSession");
     return { state: "loginNeeded", expired: true };
   }
   if (session) {
@@ -168,24 +173,31 @@ export async function getStatus(): Promise<KiteStatus> {
     return { state: "error", code: "timeout" };
   }
   const status = await readStatus();
+  if (pending) {
+    await setStatus({ state: "connecting" });
+    return { state: "connecting" };
+  }
   if (status?.state === "connecting" && !pending && !exchangeRunning) {
     const error: KiteStatus = { state: "error", code: "unknown" };
     await setStatus(error);
     return error;
   }
-  if (status) {
+  if (
+    status &&
+    (status.state === "error" ||
+      status.state === "loginNeeded" ||
+      status.state === "connecting")
+  ) {
     return status;
   }
-  const fallback: KiteStatus = keys
-    ? { state: "loginNeeded" }
-    : { state: "noKeys" };
+  const fallback: KiteStatus = { state: "loginNeeded" };
   await setStatus(fallback);
   return fallback;
 }
 
 export async function markSessionExpired(): Promise<void> {
-  await chrome.storage.local.remove("kiteSession");
   await setStatus({ state: "loginNeeded", expired: true });
+  await chrome.storage.local.remove("kiteSession");
 }
 
 export async function handleTabUpdated(

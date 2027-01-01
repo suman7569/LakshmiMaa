@@ -5,6 +5,7 @@ const sessionStorage: Record<string, unknown> = {};
 const create = vi.fn();
 const update = vi.fn();
 const get = vi.fn();
+const windowsUpdate = vi.fn();
 const localGet = vi.fn(async (key: string) =>
   Object.hasOwn(localStorage, key) ? { [key]: localStorage[key] } : {},
 );
@@ -74,6 +75,9 @@ beforeEach(() => {
       update,
       get,
     },
+    windows: {
+      update: windowsUpdate,
+    },
   });
   vi.stubGlobal("crypto", globalThis.crypto);
 });
@@ -106,6 +110,49 @@ describe("Kite auth", () => {
     });
   });
 
+  it("recomputes status after keys save, replace, delete and expiry", async () => {
+    const auth = await import("./auth");
+    sessionStorage.kiteStatus = { state: "noKeys" };
+    await expect(auth.getStatus()).resolves.toEqual({
+      state: "loginNeeded",
+    });
+    sessionStorage.kiteStatus = {
+      state: "connected",
+      userId: "testuser",
+      expiresAt: Date.now() + 60_000,
+    };
+    delete localStorage.kiteSession;
+    await expect(auth.getStatus()).resolves.toEqual({
+      state: "loginNeeded",
+    });
+    localStorage.kiteSession = {
+      accessToken: "testtoken",
+      userId: "testuser",
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
+    };
+    await expect(auth.getStatus()).resolves.toMatchObject({
+      state: "connected",
+      userId: "testuser",
+    });
+    delete localStorage.kiteKeys;
+    await expect(auth.getStatus()).resolves.toEqual({ state: "noKeys" });
+    localStorage.kiteKeys = {
+      apiKey: "testkey12345678",
+      apiSecret: "testsecret12345678",
+    };
+    localStorage.kiteSession = {
+      accessToken: "testtoken",
+      userId: "testuser",
+      createdAt: 1,
+      expiresAt: Date.now() - 1,
+    };
+    await expect(auth.getStatus()).resolves.toEqual({
+      state: "loginNeeded",
+      expired: true,
+    });
+  });
+
   it("marks an expired session as loginNeeded expired", async () => {
     localStorage.kiteSession = {
       accessToken: "testtoken",
@@ -134,6 +181,259 @@ describe("Kite auth", () => {
     );
     const auth = await import("./auth");
     await auth.logout();
+    expect(localStorage.kiteSession).toBeUndefined();
+    expect(sessionStorage.kiteStatus).toEqual({ state: "loginNeeded" });
+  });
+
+  it("logs in from a full realistic token response and fixed checksum", async () => {
+    const auth = await import("./auth");
+    sessionStorage.pendingLogin = {
+      tabId: 42,
+      state: "teststate",
+      startedAt: Date.now(),
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init: RequestInit) => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          status: "success",
+          data: {
+            access_token: "testtoken",
+            user_id: "testuser",
+            email: "fake@example.test",
+            broker: "ZERODHA",
+            exchanges: ["NSE", "BSE"],
+            meta: { demo: true },
+          },
+        }),
+        body: init.body,
+      })),
+    );
+    await auth.handleTabUpdated(42, {
+      url: "http://127.0.0.1:5210/kite/callback?state=teststate&status=success&request_token=testrequest12345678",
+    } as chrome.tabs.OnUpdatedInfo);
+    const fetchCall = vi.mocked(fetch).mock.calls[0];
+    expect(fetchCall?.[1]?.body?.toString()).toContain(
+      "checksum=47d6146b107e17a1cbce40772d17a8029dd1eabda835a1378aa5f71b13b616a2",
+    );
+    expect(localStorage.kiteSession).toMatchObject({
+      accessToken: "testtoken",
+      userId: "testuser",
+    });
+    expect(sessionStorage.kiteStatus).toMatchObject({
+      state: "connected",
+      userId: "testuser",
+    });
+  });
+
+  it("maps wrong state, missing state, another tab, timeout and closed tab", async () => {
+    const auth = await import("./auth");
+    sessionStorage.pendingLogin = {
+      tabId: 42,
+      state: "teststate",
+      startedAt: Date.now(),
+    };
+    await auth.handleTabUpdated(42, {
+      url: "http://127.0.0.1:5210/kite/callback?state=wrong&status=success&request_token=testrequest",
+    } as chrome.tabs.OnUpdatedInfo);
+    expect(sessionStorage.kiteStatus).toEqual({
+      state: "error",
+      code: "stateMismatch",
+    });
+    sessionStorage.pendingLogin = {
+      tabId: 42,
+      state: "teststate",
+      startedAt: Date.now(),
+    };
+    await auth.handleTabUpdated(42, {
+      url: "http://127.0.0.1:5210/kite/callback?status=success&request_token=testrequest",
+    } as chrome.tabs.OnUpdatedInfo);
+    expect(sessionStorage.kiteStatus).toEqual({
+      state: "error",
+      code: "stateMismatch",
+    });
+    sessionStorage.pendingLogin = {
+      tabId: 42,
+      state: "teststate",
+      startedAt: Date.now(),
+    };
+    await auth.handleTabUpdated(99, {
+      url: "http://127.0.0.1:5210/kite/callback?state=teststate&status=success&request_token=testrequest",
+    } as chrome.tabs.OnUpdatedInfo);
+    expect(sessionStorage.pendingLogin).toBeDefined();
+    await auth.handleTabUpdated(42, {
+      url: "http://127.0.0.1:5210/wrong/path?state=teststate&status=success&request_token=testrequest",
+    } as chrome.tabs.OnUpdatedInfo);
+    expect(sessionStorage.pendingLogin).toBeDefined();
+    sessionStorage.pendingLogin = {
+      tabId: 42,
+      state: "teststate",
+      startedAt: Date.now() - 300_001,
+    };
+    await auth.handleTabUpdated(42, {
+      url: "http://127.0.0.1:5210/kite/callback?state=teststate&status=success&request_token=testrequest",
+    } as chrome.tabs.OnUpdatedInfo);
+    expect(sessionStorage.kiteStatus).toEqual({
+      state: "error",
+      code: "timeout",
+    });
+    sessionStorage.pendingLogin = {
+      tabId: 42,
+      state: "teststate",
+      startedAt: Date.now(),
+    };
+    await auth.handleTabRemoved(42);
+    expect(sessionStorage.kiteStatus).toEqual({
+      state: "error",
+      code: "cancelled",
+    });
+  });
+
+  it("exchanges a repeated redirect once and maps wrong secret and network", async () => {
+    const auth = await import("./auth");
+    sessionStorage.pendingLogin = {
+      tabId: 42,
+      state: "teststate",
+      startedAt: Date.now(),
+    };
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        data: { access_token: "testtoken", user_id: "testuser" },
+      }),
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const redirect =
+      "http://127.0.0.1:5210/kite/callback?state=teststate&status=success&request_token=testrequest12345678";
+    await auth.handleTabUpdated(42, {
+      url: redirect,
+    } as chrome.tabs.OnUpdatedInfo);
+    await auth.handleTabUpdated(42, {
+      url: redirect,
+    } as chrome.tabs.OnUpdatedInfo);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    sessionStorage.pendingLogin = {
+      tabId: 42,
+      state: "teststate",
+      startedAt: Date.now(),
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: false,
+        status: 400,
+        json: async () => ({
+          error_type: "TokenException",
+          message: "checksum mismatch",
+        }),
+      })),
+    );
+    await auth.handleTabUpdated(42, {
+      url: redirect,
+    } as chrome.tabs.OnUpdatedInfo);
+    expect(sessionStorage.kiteStatus).toEqual({
+      state: "error",
+      code: "wrongSecret",
+    });
+    sessionStorage.pendingLogin = {
+      tabId: 42,
+      state: "teststate",
+      startedAt: Date.now(),
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.reject(new Error("blocked"))),
+    );
+    await auth.handleTabUpdated(42, {
+      url: redirect,
+    } as chrome.tabs.OnUpdatedInfo);
+    expect(sessionStorage.kiteStatus).toEqual({
+      state: "error",
+      code: "network",
+    });
+  });
+
+  it("rebuilds status after worker reload and keeps pending login", async () => {
+    sessionStorage.pendingLogin = {
+      tabId: 42,
+      state: "teststate",
+      startedAt: Date.now(),
+    };
+    vi.resetModules();
+    const auth = await import("./auth");
+    await expect(auth.getStatus()).resolves.toEqual({
+      state: "connecting",
+    });
+  });
+
+  it("completes redirect after worker reload", async () => {
+    sessionStorage.pendingLogin = {
+      tabId: 42,
+      state: "teststate",
+      startedAt: Date.now(),
+    };
+    vi.resetModules();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: { access_token: "testtoken", user_id: "testuser" },
+        }),
+      })),
+    );
+    const auth = await import("./auth");
+    await auth.handleTabUpdated(42, {
+      url: "http://127.0.0.1:5210/kite/callback?state=teststate&status=success&request_token=testrequest12345678",
+    } as chrome.tabs.OnUpdatedInfo);
+    expect(localStorage.kiteSession).toMatchObject({
+      accessToken: "testtoken",
+      userId: "testuser",
+    });
+  });
+
+  it("discards exchange result when keys change during login", async () => {
+    const auth = await import("./auth");
+    sessionStorage.pendingLogin = {
+      tabId: 42,
+      state: "teststate",
+      startedAt: Date.now(),
+    };
+    let resolveFetch:
+      | ((value: {
+          ok: boolean;
+          status: number;
+          json: () => Promise<unknown>;
+        }) => void)
+      | undefined;
+    const fetchMock = vi.fn(
+      () =>
+        new Promise<{
+          ok: boolean;
+          status: number;
+          json: () => Promise<unknown>;
+        }>((resolve) => {
+          resolveFetch = resolve;
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const redirectPromise = auth.handleTabUpdated(42, {
+      url: "http://127.0.0.1:5210/kite/callback?state=teststate&status=success&request_token=testrequest12345678",
+    } as chrome.tabs.OnUpdatedInfo);
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    auth.discardExchange();
+    resolveFetch?.({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        data: { access_token: "testtoken", user_id: "testuser" },
+      }),
+    });
+    await redirectPromise;
     expect(localStorage.kiteSession).toBeUndefined();
     expect(sessionStorage.kiteStatus).toEqual({ state: "loginNeeded" });
   });

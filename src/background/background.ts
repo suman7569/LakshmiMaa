@@ -28,7 +28,18 @@ chrome.runtime.onMessage.addListener(
     if (!isAppRequest(message)) {
       return;
     }
-    void handleRequest(message).then(sendResponse);
+    void handleRequest(message)
+      .then(sendResponse)
+      .catch(() =>
+        sendResponse(
+          message.type === "KITE_GET_STATUS"
+            ? {
+                type: "KITE_STATUS",
+                status: { state: "error", code: "unknown" },
+              }
+            : { type: "KITE_ACTION_DONE" },
+        ),
+      );
     return true;
   },
 );
