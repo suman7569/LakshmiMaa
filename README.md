@@ -46,6 +46,19 @@ server because extension pages and the service worker are loaded from `dist/`.
 The popup action opens the popup. Settings is the options page. Dashboard is
 opened from the popup.
 
+## Kite Connect keys
+
+1. Create a Kite Connect app at
+   [developers.kite.trade](https://developers.kite.trade).
+2. Add this exact redirect URL to the app:
+   `http://127.0.0.1:5210/kite/callback`
+3. Open Settings in the extension and save the app API key and API secret.
+4. After saving, the full secret is not shown again. Use Replace to enter new
+   values or Delete to remove the saved keys.
+
+The API key and secret are stored unencrypted on this computer using
+`chrome.storage.local`.
+
 ## Reload after changes
 
 - After source or page changes, run `npm run build` or keep `npm run dev`

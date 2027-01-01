@@ -1,8 +1,8 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "../shared/ui/styles.css";
-import { EmptyState } from "../shared/ui/EmptyState";
-import { PageShell } from "../shared/ui/PageShell";
+import "./settings.css";
+import { Settings } from "./Settings";
 
 const rootElement = document.getElementById("root");
 if (!rootElement) {
@@ -11,8 +11,6 @@ if (!rootElement) {
 
 createRoot(rootElement).render(
   <StrictMode>
-    <PageShell title="Settings">
-      <EmptyState text="Settings are ready for future content." />
-    </PageShell>
+    <Settings />
   </StrictMode>,
 );
