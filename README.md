@@ -50,7 +50,8 @@ opened from the popup.
 
 - After source or page changes, run `npm run build` or keep `npm run dev`
   running, then click the extension's reload button on `chrome://extensions`.
-- After a manifest change, reload the extension from `chrome://extensions`.
+- - After a manifest change, run `npm run build`, then reload the extension from
+  `chrome://extensions`.
 - After worker changes, reload the extension, then reopen the popup.
 - If a watch build is running, wait for it to finish before reloading.
 
