@@ -1,12 +1,15 @@
 import { z } from "zod";
 import type { KiteKeys, KiteKeysView } from "../types/kite";
 
+z.config({ jitless: true });
+
 const kiteKeysSchema = z
   .object({
-    apiKey: z.string(),
-    apiSecret: z.string(),
+    apiKey: z.string().regex(/^[A-Za-z0-9]{8,64}$/u),
+    apiSecret: z.string().regex(/^[A-Za-z0-9]{8,64}$/u),
   })
-  .strict();
+  .strict()
+  .refine((keys) => keys.apiKey !== keys.apiSecret);
 
 export type KiteKeysValidation =
   | {

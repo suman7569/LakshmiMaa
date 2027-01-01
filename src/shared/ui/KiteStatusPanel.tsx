@@ -84,7 +84,10 @@ export function KiteStatusPanel({ connectingPage = false }: Props) {
     return (
       <div>
         <p>{connectingPage ? "Connecting to Kite…" : "Connecting…"}</p>
-        {connectingPage && <p>{CONNECTING_MESSAGE}</p>}
+        <p>{CONNECTING_MESSAGE}</p>
+        <button type="button" disabled={busy} onClick={() => void login()}>
+          Open Kite tab
+        </button>
         {connectingPage && (
           <a href={chrome.runtime.getURL("settings.html")}>Settings</a>
         )}

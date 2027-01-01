@@ -156,4 +156,50 @@ describe("Settings", () => {
       "Clipboard blocked. Select the redirect URL and copy it by hand.",
     );
   });
+
+  it("clears setup form on another-tab save but keeps replace form", async () => {
+    render(<Settings />);
+    await screen.findByText("Create a Kite Connect app.");
+    fireEvent.change(screen.getByLabelText("API key"), {
+      target: { value: "typedkey12345678" },
+    });
+    fireEvent.change(screen.getByLabelText("API secret"), {
+      target: { value: "typedsecret12345678" },
+    });
+    storage.kiteKeys = {
+      apiKey: "testkey12345678",
+      apiSecret: "testsecret12345678",
+    };
+    changedListener?.({ kiteKeys: {} }, "local");
+    await screen.findByText("Saved");
+    delete storage.kiteKeys;
+    changedListener?.({ kiteKeys: {} }, "local");
+    await screen.findByText("Create a Kite Connect app.");
+    expect(screen.getByLabelText("API key")).toHaveValue("");
+    expect(screen.getByLabelText("API secret")).toHaveValue("");
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    storage.kiteKeys = {
+      apiKey: "testkey12345678",
+      apiSecret: "testsecret12345678",
+    };
+    changedListener?.({ kiteKeys: {} }, "local");
+    await screen.findByText("Saved");
+    fireEvent.click(screen.getByRole("button", { name: "Replace" }));
+    fireEvent.change(screen.getByLabelText("API key"), {
+      target: { value: "replacekey12345678" },
+    });
+    fireEvent.change(screen.getByLabelText("API secret"), {
+      target: { value: "replacesecret12345678" },
+    });
+    storage.kiteKeys = {
+      apiKey: "testkey99999999",
+      apiSecret: "testsecret99999999",
+    };
+    changedListener?.({ kiteKeys: {} }, "local");
+    expect(screen.getByLabelText("API key")).toHaveValue("replacekey12345678");
+    expect(screen.getByLabelText("API secret")).toHaveValue(
+      "replacesecret12345678",
+    );
+  });
 });

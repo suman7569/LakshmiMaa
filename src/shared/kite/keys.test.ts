@@ -122,6 +122,23 @@ describe("Kite key storage", () => {
     });
   });
 
+  it("treats invalid stored key formats or equal keys as damaged", async () => {
+    storage.kiteKeys = {
+      apiKey: "test-key!",
+      apiSecret: "testsecret12345678",
+    };
+    await expect(getKiteKeys()).resolves.toBeNull();
+    await expect(getKiteKeysView()).resolves.toEqual({
+      saved: false,
+      damaged: true,
+    });
+    storage.kiteKeys = {
+      apiKey: "testkey12345678",
+      apiSecret: "testkey12345678",
+    };
+    await expect(getKiteKeys()).resolves.toBeNull();
+  });
+
   it("returns no keys for absent data", async () => {
     await expect(getKiteKeys()).resolves.toBeNull();
     await expect(getKiteKeysView()).resolves.toEqual({ saved: false });

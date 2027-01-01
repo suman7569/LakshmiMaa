@@ -28,6 +28,7 @@ export function Settings() {
   const saveGuard = useRef(false);
   const deleteGuard = useRef(false);
   const redirectRef = useRef<HTMLInputElement>(null);
+  const modeRef = useRef<FormMode>("setup");
 
   const loadView = async () => {
     setLoadState({ phase: "loading" });
@@ -49,7 +50,16 @@ export function Settings() {
     ) => {
       if (areaName === "local" && "kiteKeys" in changes) {
         void getKiteKeysView()
-          .then((view) => setLoadState({ phase: "loaded", view }))
+          .then((view) => {
+            setLoadState({ phase: "loaded", view });
+            if (view.saved && modeRef.current !== "replace") {
+              setApiKey("");
+              setApiSecret("");
+              setApiKeyError(undefined);
+              setApiSecretError(undefined);
+              setDeleteConfirm(false);
+            }
+          })
           .catch(() => setLoadState({ phase: "failed" }));
       }
     };
@@ -80,6 +90,7 @@ export function Settings() {
       setApiKey("");
       setApiSecret("");
       setMode("setup");
+      modeRef.current = "setup";
       setOperationError("");
       try {
         const view = await getKiteKeysView();
@@ -104,6 +115,7 @@ export function Settings() {
       await deleteKiteKeys();
       setLoadState({ phase: "loaded", view: { saved: false } });
       setMode("setup");
+      modeRef.current = "setup";
       setDeleteConfirm(false);
     } catch {
       setOperationError("Could not delete the keys. Please try again.");
@@ -155,6 +167,11 @@ export function Settings() {
               view={loadState.view}
               onReplace={() => {
                 setMode("replace");
+                modeRef.current = "replace";
+                setApiKey("");
+                setApiSecret("");
+                setApiKeyError(undefined);
+                setApiSecretError(undefined);
                 setOperationError("");
                 setDeleteConfirm(false);
               }}
@@ -181,6 +198,7 @@ export function Settings() {
               onSave={handleSave}
               onCancel={() => {
                 setMode("setup");
+                modeRef.current = "setup";
                 setApiKey("");
                 setApiSecret("");
                 setApiKeyError(undefined);
