@@ -1,1 +1,68 @@
 # LakshmiMaa
+
+Private Chrome extension foundation built with Manifest V3, TypeScript, React,
+Vite, Vitest, ESLint, and Prettier.
+
+## Setup
+
+1. Install the pinned Node version from `.nvmrc` (currently Node 22.23.5).
+2. Run `npm ci`.
+3. Run `npm run dev` to create `dist/` and rebuild on source changes.
+
+The development script is `vite build --watch`; it never starts the Vite dev
+server because extension pages and the service worker are loaded from `dist/`.
+
+## Scripts
+
+- `npm run dev` — build in watch mode.
+- `npm run typecheck` — TypeScript check only.
+- `npm run build` — typecheck, Vite build, then validate `dist/manifest.json`.
+- `npm run lint` — ESLint and Prettier checks.
+- `npm test` — run all Vitest tests once.
+- `npm run format` — write Prettier formatting.
+
+## Folder guide
+
+- `.github/workflows/ci.yml` — CI for push and pull request.
+- `public/manifest.json` — Manifest V3 source; build injects the package version.
+- `public/icons/` — original placeholder PNG icons.
+- `popup.html`, `dashboard.html`, `settings.html` — three Vite HTML entries.
+- `scripts/check-dist.mjs` — verifies files named by `dist/manifest.json`.
+- `src/background/` — module service worker.
+- `src/popup/`, `src/dashboard/`, `src/settings/` — React page entries.
+- `src/shared/types/` — request and response types.
+- `src/shared/maths/` — reserved shared math module.
+- `src/shared/ui/` — shared page UI and styles.
+- `src/test/` — test setup.
+
+## Load unpacked in Chrome
+
+1. Run `npm run build`.
+2. Open `chrome://extensions`.
+3. Enable Developer mode.
+4. Choose **Load unpacked** and select this repository's `dist/` folder.
+5. Pin the extension if desired.
+
+The popup action opens the popup. Settings is the options page. Dashboard is
+opened from the popup.
+
+## Reload after changes
+
+- After source or page changes, run `npm run build` or keep `npm run dev`
+  running, then click the extension's reload button on `chrome://extensions`.
+- After a manifest change, reload the extension from `chrome://extensions`.
+- After worker changes, reload the extension, then reopen the popup.
+- If a watch build is running, wait for it to finish before reloading.
+
+## Common problems
+
+- **Extension does not load:** confirm `dist/manifest.json` exists and
+  `npm run build` completed without errors.
+- **Popup remains unavailable:** reload the extension, reopen the popup, and
+  confirm the service worker is active on `chrome://extensions`.
+- **Manifest file missing:** run `npm run build`; `check-dist.mjs` reports the
+  exact missing file.
+- **Changes not visible:** reload the extension after a build, and reopen the
+  page or popup.
+- **Node mismatch:** use `nvm use` in a shell that supports nvm, or install the
+  Node version shown in `.nvmrc`.
