@@ -1,10 +1,4 @@
-import {
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-  useSyncExternalStore,
-} from "react";
+import { useCallback, useMemo, useSyncExternalStore } from "react";
 import type {
   AppError,
   RequestInput,
@@ -13,10 +7,12 @@ import type {
 } from "../messages";
 import type { KiteStatus } from "../types/kite";
 import type { Mode, StreamStatus, Tick } from "../types/stream";
-import { tickStore } from "./index";
-import { client } from "./index";
 import { PageRequestError } from "./errors";
+import { getKiteStatus, subscribeKiteStatus } from "./kiteStatusStore";
+import { client, tickStore } from "./shared";
+import { higherMode } from "./tickStore";
 
+/** The latest tick of one token. undefined as token uses nothing. */
 export function useTick(
   token: number | undefined,
   mode: Mode,
@@ -25,7 +21,7 @@ export function useTick(
     (listener: () => void) =>
       token === undefined
         ? () => undefined
-        : tickStore.use(token, mode, () => listener()),
+        : tickStore.use(token, mode, listener),
     [token, mode],
   );
   return useSyncExternalStore(subscribe, () =>
@@ -33,168 +29,142 @@ export function useTick(
   );
 }
 
+/** The latest ticks of a list. A new array with the same content is fine. */
 export function useTicks(
-  items: { token: number; mode: Mode }[],
+  items: readonly { token: number; mode: Mode }[],
 ): ReadonlyMap<number, Tick> {
-  const key = items.map((item) => `${item.token}:${item.mode}`).join(",");
-  const itemsRef = useRef(items);
-  useEffect(() => {
-    itemsRef.current = items;
-  }, [items]);
-  const cache = useRef<{ key: string; map: ReadonlyMap<number, Tick> }>({
-    key: "",
-    map: new Map(),
-  });
-  const subscribe = useCallback(
-    (listener: () => void) => {
-      void key;
-      const releases = itemsRef.current.map((item) =>
-        tickStore.use(item.token, item.mode, () => listener()),
-      );
-      return () => releases.forEach((release) => release());
-    },
-    [key],
-  );
-  const snapshot = useSyncExternalStore(subscribe, () => {
-    if (cache.current.key === key) {
-      const old = cache.current.map;
-      let same = true;
-      for (const item of items) {
-        if (old.get(item.token) !== tickStore.getTick(item.token)) {
-          same = false;
-          break;
-        }
-      }
-      const known = items.filter((item) =>
-        tickStore.getTick(item.token),
-      ).length;
-      if (same && old.size === known) {
-        return old;
-      }
-    }
-    const map = new Map<number, Tick>();
-    for (const item of items) {
-      const tick = tickStore.getTick(item.token);
-      if (tick) {
-        map.set(item.token, tick);
-      }
-    }
-    cache.current = { key, map };
-    return map;
-  });
-  return snapshot;
+  const key = JSON.stringify(items.map(({ token, mode }) => [token, mode]));
+  const view = useMemo(() => createTicksView(key), [key]);
+  return useSyncExternalStore(view.subscribe, view.getSnapshot);
 }
 
 export function useStreamStatus(): StreamStatus {
-  return useSyncExternalStore(
-    (listener) => tickStore.onStatus(listener),
-    () => tickStore.getStatus(),
-  );
+  return useSyncExternalStore(tickStore.onStatus, tickStore.getStatus);
 }
 
+/** Why the last subscription failed, or that the extension was updated. */
 export function useSubscribeError(): AppError | undefined {
-  return useSyncExternalStore(
-    (listener) => tickStore.onSubscribeError(listener),
-    () => tickStore.getSubscribeError(),
-  );
-}
-
-export function useRequest<N extends RequestName>(
-  name: N,
-  payload: RequestInput<N>,
-): {
-  data: RequestOutput<N> | undefined;
-  error: PageRequestError | undefined;
-  loading: boolean;
-  retry: () => void;
-} {
-  const [state, setState] = useState<{
-    data?: RequestOutput<N>;
-    error?: PageRequestError;
-    loading: boolean;
-  }>({ loading: true });
-  const attempt = useRef(0);
-  const controller = useRef<AbortController | undefined>(undefined);
-  const run = useCallback(
-    (retry = false) => {
-      const current = ++attempt.current;
-      controller.current?.abort();
-      controller.current = new AbortController();
-      setState((old) => ({
-        ...(retry && old.data !== undefined ? { data: old.data } : {}),
-        loading: true,
-      }));
-      void client
-        .request(name, payload, {
-          signal: controller.current.signal,
-        })
-        .then((data) => {
-          if (attempt.current === current) {
-            setState({ data, loading: false });
-          }
-        })
-        .catch((error: unknown) => {
-          if (attempt.current === current) {
-            setState({
-              error:
-                error instanceof PageRequestError
-                  ? error
-                  : new PageRequestError(
-                      "internal",
-                      "Something went wrong. Please try again.",
-                      false,
-                    ),
-              loading: false,
-            });
-          }
-        });
-    },
-    [name, payload],
-  );
-  useEffect(() => {
-    queueMicrotask(() => run());
-    return () => {
-      attempt.current += 1;
-      controller.current?.abort();
-    };
-  }, [run]);
-  return {
-    data: state.data,
-    error: state.error,
-    loading: state.loading,
-    retry: () => run(true),
-  };
+  return useSyncExternalStore(tickStore.onProblem, tickStore.getProblem);
 }
 
 export function useKiteStatus(): KiteStatus | undefined {
-  const [state, setState] = useState<KiteStatus | undefined>();
-  const read = useCallback(async () => {
-    const stored = await chrome.storage.session.get("kiteStatus");
-    const status = stored.kiteStatus as KiteStatus | undefined;
-    setState(status);
-  }, []);
-  useEffect(() => {
-    queueMicrotask(() => void read());
-    const changed = (
-      changes: Record<string, chrome.storage.StorageChange>,
-      areaName: string,
-    ) => {
-      if (areaName === "session" && "kiteStatus" in changes) {
-        setState(changes.kiteStatus?.newValue as KiteStatus | undefined);
-      }
-    };
-    chrome.storage.onChanged.addListener(changed);
-    const timer = setInterval(() => {
-      setState((current) =>
-        current?.state === "connected" && current.expiresAt <= Date.now()
-          ? { state: "loginNeeded", expired: true }
-          : current,
+  return useSyncExternalStore(subscribeKiteStatus, getKiteStatus);
+}
+
+export type RequestState<T> = {
+  data: T | undefined;
+  error: PageRequestError | undefined;
+  loading: boolean;
+};
+
+/** Sends the request when the component mounts or the payload changes. */
+export function useRequest<N extends RequestName>(
+  name: N,
+  payload: RequestInput<N>,
+): RequestState<RequestOutput<N>> & { retry: () => void } {
+  // Compared by content, so an inline object does not send it again.
+  const key = JSON.stringify(payload);
+  const view = useMemo(
+    () => createRequestView(name, JSON.parse(key) as RequestInput<N>),
+    [name, key],
+  );
+  const state = useSyncExternalStore(view.subscribe, view.getSnapshot);
+  return { ...state, retry: view.retry };
+}
+
+function createTicksView(key: string) {
+  const items = JSON.parse(key) as [number, Mode][];
+  const modes = new Map<number, Mode>();
+  for (const [token, mode] of items) {
+    modes.set(token, higherMode(modes.get(token), mode));
+  }
+  let snapshot: ReadonlyMap<number, Tick> = new Map();
+
+  return {
+    subscribe(listener: () => void) {
+      const releases = Array.from(modes, ([token, mode]) =>
+        tickStore.use(token, mode, listener),
       );
-    }, 1_000);
-    return () => {
-      chrome.storage.onChanged.removeListener(changed);
-      clearInterval(timer);
-    };
-  }, [read]);
-  return state;
+      return () => releases.forEach((release) => release());
+    },
+    /** Returns the same map until one of its ticks changed. */
+    getSnapshot() {
+      let known = 0;
+      let same = true;
+      for (const token of modes.keys()) {
+        const tick = tickStore.getTick(token);
+        known += tick ? 1 : 0;
+        same &&= snapshot.get(token) === tick;
+      }
+      if (!same || known !== snapshot.size) {
+        const next = new Map<number, Tick>();
+        for (const token of modes.keys()) {
+          const tick = tickStore.getTick(token);
+          if (tick) {
+            next.set(token, tick);
+          }
+        }
+        snapshot = next;
+      }
+      return snapshot;
+    },
+  };
+}
+
+function createRequestView<N extends RequestName>(
+  name: N,
+  payload: RequestInput<N>,
+) {
+  type State = RequestState<RequestOutput<N>>;
+  const listeners = new Set<() => void>();
+  let controller: AbortController | undefined;
+  let state: State = { data: undefined, error: undefined, loading: true };
+
+  const update = (next: State) => {
+    state = next;
+    for (const listener of [...listeners]) {
+      listener();
+    }
+  };
+  const start = () => {
+    controller?.abort();
+    const current = new AbortController();
+    controller = current;
+    client.request(name, payload, { signal: current.signal }).then(
+      (data) => {
+        if (controller === current) {
+          update({ data, error: undefined, loading: false });
+        }
+      },
+      (error: unknown) => {
+        if (controller === current && error instanceof PageRequestError) {
+          update({ data: state.data, error, loading: false });
+        }
+      },
+    );
+  };
+
+  return {
+    getSnapshot: () => state,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      if (!controller) {
+        start();
+      }
+      return () => {
+        listeners.delete(listener);
+        // Strict Mode subscribes again at once. Cancel only if nobody does.
+        queueMicrotask(() => {
+          if (listeners.size === 0) {
+            controller?.abort();
+            controller = undefined;
+          }
+        });
+      };
+    },
+    retry() {
+      update({ data: state.data, error: undefined, loading: true });
+      start();
+    },
+  };
 }

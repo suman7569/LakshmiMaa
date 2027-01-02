@@ -116,50 +116,57 @@ If Chrome stops the worker, pages must request their data again. A page that
 needs status must ask the worker for status again; the worker rebuilds status
 from local and session storage.
 
-## Page worker requests and live updates
+## Talking to the worker from a page
 
-Pages communicate with the background worker through `src/shared/client/`.
-Importing the client or hooks does not connect, start a timer, or add a
-listener. The shared client connects only on the first request or subscription.
+Pages use `src/shared/client/`. It holds one port to the worker, reconnects when
+it must, and does nothing until the first use.
 
-To add a request:
+**Add a request**
 
-1. Add one definition to `requestDefinitions` in `src/shared/messages.ts`.
-   Define its Zod input schema, output type, and `safeToRepeat`.
-2. Register a handler in `background.ts` with `handleRequest(name, handler)`.
-   The handler receives the parsed input and `{ signal, pageId }`.
-3. Use `useRequest(name, payload)` in React, or `client.request(name, payload)`
-   outside React.
+1. Add a definition to `requestDefinitions` in `src/shared/messages.ts`: the Zod
+   schema of the input, the type of the output, and `safeToRepeat`.
+2. Register the handler in the worker with `handleRequest` from
+   `src/background/pages`. It gets the checked input and `{ signal, pageId }`.
+   Throw a `RequestError` for a message that the user may read. Every other
+   error reaches the page as "Something went wrong."
+3. Use it in a page:
 
-Never add a request that returns the API secret or access token.
-`safeToRepeat` is true only when sending the request twice cannot have an
-unsafe side effect. A request that is not safe to repeat is sent once and
-rejects with `connectionLost` if the worker disappears before it replies.
+```tsx
+import { request, useRequest } from "../shared/client";
 
-The page ID is one random UUID per page load. A worker restart drops the old
-port. Open requests repeat once when safe; subscriptions are sent again on a
-new port. A page with no open request or subscription does not reconnect by
-itself. A page with subscriptions reconnects after the worker restart.
+const { data, error, loading, retry } = useRequest("ping", null);
+const { version } = await request("ping", null, { timeoutMs: 2_000 });
+```
 
-Use live prices with:
+`safeToRepeat` is true only if sending the request twice does no harm. After a
+lost connection such a request is sent once more. Any other request, such as a
+save or a delete, fails with `connectionLost` and is never sent again. The time
+limit is 30 seconds. Inputs and outputs must be plain JSON. Never add a request
+that returns the API secret or the access token.
 
-```ts
-import { useTick, useTicks } from "./shared/client";
+**Show live prices**
 
-const tick = useTick(256265, "quote");
-const ticks = useTicks([
-  { token: 256265, mode: "quote" },
+```tsx
+import { useTick, useTicks } from "../shared/client";
+
+const nifty = useTick(256265, "quote"); // undefined until a price is known
+const all = useTicks([
+  { token: 256265, mode: "ltp" },
   { token: 408065, mode: "ltp" },
 ]);
 ```
 
-`useTick` returns the latest known tick for one token. `useTicks` returns a
-readonly map. `undefined` in `useTick` uses no subscription.
+A component renders again only when one of its own tokens changes. Several
+components can use the same token. `useStreamStatus`, `useSubscribeError` and
+`useKiteStatus` give the state of the connection and of the login.
 
-Live updates skip prices. Order flow, alerts, candles, and other features that
-must read prices must read ticks in the background worker. Pages receive
-changed fields for display, but they are not the source of truth for
-price-dependent worker logic.
+The worker sends only changed values, every 500 ms, or every 2 seconds to a
+hidden page. **Prices in between are skipped.** Order flow, alerts and candles
+must read every tick in the worker with `onTicks`.
+
+**When Chrome stops the worker**, a page with live prices or open requests
+connects again within about 3 seconds and sends its full list. An idle page
+leaves the worker asleep, and so does a page that waits for a login.
 
 ## Live prices
 

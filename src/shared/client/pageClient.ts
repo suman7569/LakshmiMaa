@@ -1,9 +1,9 @@
 import {
   requestDefinitions,
-  type RequestDefinition,
   workerMessageSchema,
   type AppError,
   type PageMessage,
+  type RequestDefinition,
   type RequestInput,
   type RequestName,
   type RequestOutput,
@@ -13,22 +13,15 @@ import {
 import type { Mode, StreamStatus } from "../types/stream";
 import { PageRequestError } from "./errors";
 
-type RequestOptions = { signal?: AbortSignal; timeoutMs?: number };
+export type RequestOptions = { signal?: AbortSignal; timeoutMs?: number };
+type Subscription = { token: number; mode: Mode };
 type OpenRequest = {
-  id: string;
-  name: RequestName;
-  payload: unknown;
+  message: Extract<PageMessage, { kind: "request" }>;
+  safeToRepeat: boolean;
+  repeated: boolean;
   resolve: (value: unknown) => void;
   reject: (error: PageRequestError) => void;
-  timeout: ReturnType<typeof setTimeout>;
-  abortListener: (() => void) | undefined;
-  signal: AbortSignal | undefined;
-  repeated: boolean;
-  safe: boolean;
 };
-type TickListener = (full: boolean, items: TickChange[]) => void;
-type StatusListener = (status: StreamStatus) => void;
-type ErrorListener = (error: AppError) => void;
 
 export type PageClient = {
   request<N extends RequestName>(
@@ -36,395 +29,315 @@ export type PageClient = {
     payload: RequestInput<N>,
     options?: RequestOptions,
   ): Promise<RequestOutput<N>>;
-  setSubscriptions(items: { token: number; mode: Mode }[]): void;
-  onTicks(listener: TickListener): () => void;
-  onStatus(listener: StatusListener): () => void;
-  onSubscribeError(listener: ErrorListener): () => void;
-  getStatus(): StreamStatus;
-  getSubscribeError(): AppError | undefined;
+  setSubscriptions(items: Subscription[]): void;
+  onTicks(listener: (full: boolean, items: TickChange[]) => void): void;
+  onStatus(listener: (status: StreamStatus) => void): void;
+  onProblem(listener: (error: AppError) => void): void;
 };
 
+const REQUEST_TIMEOUT_MS = 30_000;
+const READY_TIMEOUT_MS = 5_000;
+// A connection that lasted this long was good, so the waits start again.
+const GOOD_CONNECTION_MS = 5_000;
+const WAITS = [0, 250, 500, 1_000, 2_000];
+
+/**
+ * One port for the page. It connects on first use and reconnects by itself
+ * only while there are open requests or live subscriptions.
+ */
 export function createPageClient(
   definitions: Record<
     string,
     RequestDefinition<unknown, unknown>
   > = requestDefinitions,
 ): PageClient {
-  let port: chrome.runtime.Port | undefined;
-  let generation = 0;
-  let ready = false;
-  let readyTimer: ReturnType<typeof setTimeout> | undefined;
-  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
-  let reconnectIndex = 0;
-  let stopped = false;
-  let listenersAdded = false;
-  let hidden = document.hidden;
-  let pageHide = false;
-  let status: StreamStatus = "idle";
-  let subscribeError: AppError | undefined;
   const pageId = crypto.randomUUID();
   const open = new Map<string, OpenRequest>();
-  const tickListeners = new Set<TickListener>();
-  const statusListeners = new Set<StatusListener>();
-  const errorListeners = new Set<ErrorListener>();
-  let subscriptions: { token: number; mode: Mode }[] = [];
-  let lastSentSubscriptions: { token: number; mode: Mode }[] = [];
+  const tickListeners: ((full: boolean, items: TickChange[]) => void)[] = [];
+  const statusListeners: ((status: StreamStatus) => void)[] = [];
+  const problemListeners: ((error: AppError) => void)[] = [];
 
-  function ensureListeners(): void {
-    if (listenersAdded) {
+  let port: chrome.runtime.Port | undefined;
+  let connectedAt = 0;
+  let ready = false;
+  let waitIndex = 0;
+  let readyTimer: ReturnType<typeof setTimeout> | undefined;
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  let subscriptions: Subscription[] = [];
+  let status: StreamStatus = "idle";
+  let listening = false;
+  // The page is in the back/forward cache.
+  let away = false;
+  // The extension was updated. Only a page reload helps.
+  let stopped = false;
+
+  /** True if a lost connection must come back without a new use. */
+  function isNeeded(): boolean {
+    // Without a login the worker has no prices. Waking it would be useless.
+    return (
+      open.size > 0 || (subscriptions.length > 0 && status !== "loginNeeded")
+    );
+  }
+
+  function connect(): void {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = undefined;
+    if (port || away || stopped) {
       return;
     }
-
-    function storageChanged(
-      changes: Record<string, chrome.storage.StorageChange>,
-      areaName: string,
-    ): void {
-      if (
-        areaName === "session" &&
-        "kiteStatus" in changes &&
-        (changes.kiteStatus?.newValue as { state?: string } | undefined)
-          ?.state === "connected"
-      ) {
-        status = "idle";
-        connect();
+    let next: chrome.runtime.Port;
+    try {
+      if (!chrome.runtime.id) {
+        throw new Error("The extension was updated.");
       }
-    }
-    listenersAdded = true;
-    document.addEventListener("visibilitychange", visibilityChanged);
-    window.addEventListener("pagehide", pageHidden);
-    window.addEventListener("pageshow", pageShown);
-    chrome.storage.onChanged.addListener(storageChanged);
-  }
-
-  function post(
-    target: chrome.runtime.Port,
-    message: PageMessage | WorkerMessage,
-  ): void {
-    try {
-      target.postMessage(message);
+      next = chrome.runtime.connect({ name: "page" });
     } catch {
-      drop(target);
-    }
-  }
-
-  function drop(target: chrome.runtime.Port): void {
-    if (port !== target) {
+      stop();
       return;
     }
-    lostConnection();
+    port = next;
+    connectedAt = Date.now();
+    ready = false;
+    next.onMessage.addListener((message: unknown) => {
+      if (port === next) {
+        receive(message);
+      }
+    });
+    next.onDisconnect.addListener(() => {
+      // Reading it keeps Chrome from printing a warning.
+      void chrome.runtime.lastError;
+      if (port === next) {
+        connectionLost();
+      }
+    });
+    readyTimer = setTimeout(connectionLost, READY_TIMEOUT_MS);
+    // Chrome keeps these until the worker has started.
+    post({ kind: "hello", protocol: 1, pageId });
+    if (document.hidden) {
+      post({ kind: "visibility", visible: false });
+    }
+    if (subscriptions.length) {
+      post({ kind: "subscribe", items: subscriptions });
+    }
+    for (const { message } of open.values()) {
+      post(message);
+    }
+  }
+
+  function post(message: PageMessage): void {
     try {
-      target.disconnect();
+      port?.postMessage(message);
+    } catch {
+      connectionLost();
+    }
+  }
+
+  function closePort(): void {
+    clearTimeout(readyTimer);
+    const old = port;
+    port = undefined;
+    try {
+      old?.disconnect();
     } catch {
       // The port is already gone.
     }
   }
 
-  function lostConnection(): void {
-    port = undefined;
-    ready = false;
-    clearTimeout(readyTimer);
-    for (const entry of open.values()) {
-      if (entry.safe && !entry.repeated) {
+  function connectionLost(): void {
+    if (!port) {
+      return;
+    }
+    if (ready && Date.now() - connectedAt >= GOOD_CONNECTION_MS) {
+      waitIndex = 0;
+    }
+    closePort();
+    for (const entry of [...open.values()]) {
+      if (entry.safeToRepeat && !entry.repeated) {
         entry.repeated = true;
       } else {
-        finish(
-          entry,
-          undefined,
-          error("connectionLost", "Connection lost.", false),
+        entry.reject(
+          new PageRequestError(
+            "connectionLost",
+            "The connection was lost. Please try again.",
+            true,
+          ),
         );
       }
     }
-    if (open.size || subscriptions.length) {
-      if (status !== "loginNeeded") {
-        status = "reconnecting";
-      }
-      for (const listener of statusListeners) {
-        listener(status);
-      }
-      scheduleReconnect();
+    if (subscriptions.length && status !== "loginNeeded") {
+      setStatus("reconnecting");
     }
+    if (isNeeded() && !away) {
+      const wait = WAITS[Math.min(waitIndex, WAITS.length - 1)]!;
+      waitIndex += 1;
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = undefined;
+        if (isNeeded()) {
+          connect();
+        }
+      }, wait);
+    }
+  }
+
+  function stop(): void {
+    stopped = true;
+    const error = new PageRequestError(
+      "extensionUpdated",
+      "Extension updated. Reload this page.",
+      false,
+    );
+    for (const entry of [...open.values()]) {
+      entry.reject(error);
+    }
+    setStatus("error");
+    emit(problemListeners, {
+      code: error.code,
+      message: error.message,
+      retryable: false,
+    });
+  }
+
+  function receive(value: unknown): void {
+    const parsed = workerMessageSchema.safeParse(value);
+    if (!parsed.success) {
+      return;
+    }
+    const message = parsed.data as WorkerMessage;
+    switch (message.kind) {
+      case "ready":
+        ready = true;
+        clearTimeout(readyTimer);
+        break;
+      case "reply": {
+        const entry = open.get(message.id);
+        if (message.ok) {
+          entry?.resolve(message.data);
+        } else {
+          const { code, message: text, retryable } = message.error;
+          entry?.reject(new PageRequestError(code, text, retryable));
+        }
+        break;
+      }
+      case "ticks":
+        for (const listener of tickListeners) {
+          listener(message.full, message.items);
+        }
+        break;
+      case "streamStatus":
+        setStatus(message.status);
+        break;
+      case "subscribeError":
+        emit(problemListeners, message.error);
+        break;
+    }
+  }
+
+  function setStatus(next: StreamStatus): void {
+    status = next;
+    emit(statusListeners, next);
+  }
+
+  /** Added on first use, so importing this file has no side effects. */
+  function listen(): void {
+    if (listening) {
+      return;
+    }
+    listening = true;
+    document.addEventListener("visibilitychange", () => {
+      post({ kind: "visibility", visible: !document.hidden });
+    });
+    window.addEventListener("pagehide", () => {
+      away = true;
+      clearTimeout(reconnectTimer);
+      connectionLost();
+    });
+    window.addEventListener("pageshow", () => {
+      away = false;
+      if (isNeeded()) {
+        connect();
+      }
+    });
+    chrome.storage.onChanged.addListener((changes, area) => {
+      const change = area === "session" ? changes.kiteStatus : undefined;
+      const value = change?.newValue as { state?: string } | undefined;
+      if (value?.state === "connected" && subscriptions.length) {
+        connect();
+      }
+    });
   }
 
   function request<N extends RequestName>(
     name: N,
     payload: RequestInput<N>,
-    options: RequestOptions = {},
+    { signal, timeoutMs = REQUEST_TIMEOUT_MS }: RequestOptions = {},
   ): Promise<RequestOutput<N>> {
-    ensureListeners();
-    if (options.signal?.aborted) {
-      return Promise.reject(
-        new PageRequestError("cancelled", "Request cancelled.", false),
-      );
-    }
-    if (stopped) {
-      return Promise.reject(
-        new PageRequestError(
-          "extensionUpdated",
-          "Extension updated. Reload this page.",
-          false,
-        ),
-      );
-    }
-    const id = crypto.randomUUID();
-    const timeoutMs = options.timeoutMs ?? 30_000;
-    const definition = definitions[name]!;
-    return new Promise<RequestOutput<N>>((resolve, reject) => {
-      const entry: OpenRequest = {
-        id,
-        name,
-        payload,
-        resolve: (value) => resolve(value as RequestOutput<N>),
-        reject,
-        timeout: setTimeout(() => {
-          finish(
-            entry,
-            undefined,
-            error("timeout", "Request timed out.", true),
-          );
-          if (port && ready) {
-            post(port, { kind: "cancel", id });
-          }
-        }, timeoutMs),
+    return new Promise((resolve, reject) => {
+      const id = crypto.randomUUID();
+      const cancelled = () =>
+        new PageRequestError("cancelled", "The request was cancelled.", false);
+      if (signal?.aborted) {
+        reject(cancelled());
+        return;
+      }
+      if (stopped) {
+        reject(
+          new PageRequestError(
+            "extensionUpdated",
+            "Extension updated. Reload this page.",
+            false,
+          ),
+        );
+        return;
+      }
+      const settle = () => {
+        open.delete(id);
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const giveUp = (error: PageRequestError) => {
+        settle();
+        reject(error);
+        post({ kind: "cancel", id });
+      };
+      const onAbort = () => giveUp(cancelled());
+      const timer = setTimeout(() => {
+        giveUp(
+          new PageRequestError(
+            "timeout",
+            "This took too long. Please try again.",
+            true,
+          ),
+        );
+      }, timeoutMs);
+      signal?.addEventListener("abort", onAbort);
+      const message = { kind: "request", id, name, payload } as const;
+      open.set(id, {
+        message,
+        safeToRepeat: definitions[name]?.safeToRepeat === true,
         repeated: false,
-        safe: definition.safeToRepeat,
-        abortListener: undefined,
-        signal: options.signal,
-      };
-      open.set(id, entry);
-      const abort = () => {
-        finish(
-          entry,
-          undefined,
-          error("cancelled", "Request cancelled.", false),
-        );
-        if (port && ready) {
-          post(port, { kind: "cancel", id });
-        }
-      };
-      entry.abortListener = abort;
-      options.signal?.addEventListener("abort", abort, { once: true });
-      connect();
-      sendRequest(entry);
-    });
-  }
-
-  function connect(): void {
-    if (stopped || port || pageHide) {
-      return;
-    }
-    if (status === "loginNeeded" && open.size === 0 && subscriptions.length) {
-      return;
-    }
-    try {
-      if (!chrome.runtime.id) {
-        extensionUpdated();
-        return;
-      }
-      let next: chrome.runtime.Port;
-      try {
-        next = chrome.runtime.connect({ name: "page" });
-      } catch {
-        extensionUpdated();
-        return;
-      }
-      port = next;
-      ready = false;
-      generation += 1;
-      const currentGeneration = generation;
-      next.onMessage.addListener((message: unknown) => {
-        if (port !== next || generation !== currentGeneration) {
-          return;
-        }
-        receive(message);
+        resolve: (value) => {
+          settle();
+          resolve(value as RequestOutput<N>);
+        },
+        reject: (error) => {
+          settle();
+          reject(error);
+        },
       });
-      next.onDisconnect.addListener(() => {
-        void chrome.runtime.lastError;
-        if (port !== next || generation !== currentGeneration) {
-          return;
-        }
-        lostConnection();
-      });
-      post(next, {
-        kind: "hello",
-        protocol: 1,
-        pageId,
-      });
-      if (hidden) {
-        post(next, { kind: "visibility", visible: false });
-      }
-      if (subscriptions.length) {
-        post(next, { kind: "subscribe", items: subscriptions });
-      }
-      for (const entry of open.values()) {
-        sendRequest(entry);
-      }
-      readyTimer = setTimeout(() => {
-        if (port === next && !ready) {
-          try {
-            next.disconnect();
-          } catch {
-            // The port is already gone.
-          }
-          port = undefined;
-          scheduleReconnect();
-        }
-      }, 5_000);
-    } catch {
-      extensionUpdated();
-    }
-  }
-
-  function receive(message: unknown): void {
-    const parsed = workerMessageSchema.safeParse(message);
-    if (!parsed.success) {
-      return;
-    }
-    const data = parsed.data as WorkerMessage;
-    if (data.kind === "ready") {
-      ready = true;
-      clearTimeout(readyTimer);
-      reconnectIndex = 0;
-      for (const entry of open.values()) {
-        sendRequest(entry);
-      }
-      return;
-    }
-    if (data.kind === "reply") {
-      const entry = open.get(data.id);
-      if (!entry) {
-        return;
-      }
-      open.delete(data.id);
-      clearTimeout(entry.timeout);
-      if (entry.abortListener) {
-        entry.signal?.removeEventListener("abort", entry.abortListener);
-        entry.abortListener = undefined;
-      }
-      if (data.ok) {
-        entry.resolve(data.data);
+      listen();
+      if (port) {
+        post(message);
       } else {
-        entry.reject(
-          error(data.error.code, data.error.message, data.error.retryable),
-        );
+        connect();
       }
-      return;
-    }
-    if (data.kind === "ticks") {
-      for (const listener of tickListeners) {
-        listener(data.full, data.items);
-      }
-    } else if (data.kind === "streamStatus") {
-      status = data.status;
-      for (const listener of statusListeners) {
-        listener(status);
-      }
-    } else if (data.kind === "subscribeError") {
-      subscribeError = data.error;
-      for (const listener of errorListeners) {
-        listener(data.error);
-      }
-    }
-  }
-
-  function sendRequest(entry: OpenRequest): void {
-    if (!port || !ready) {
-      return;
-    }
-    post(port, {
-      kind: "request",
-      id: entry.id,
-      name: entry.name,
-      payload: entry.payload,
     });
   }
 
-  function scheduleReconnect(): void {
-    if (reconnectTimer || stopped || pageHide) {
-      return;
-    }
-    const waits = [0, 250, 500, 1_000, 2_000];
-    const wait = waits[Math.min(reconnectIndex, waits.length - 1)]!;
-    reconnectIndex += 1;
-    reconnectTimer = setTimeout(() => {
-      reconnectTimer = undefined;
-      connect();
-    }, wait);
-  }
-
-  function extensionUpdated(): void {
-    stopped = true;
-    clearTimeout(reconnectTimer);
-    clearTimeout(readyTimer);
-    for (const entry of open.values()) {
-      finish(
-        entry,
-        undefined,
-        error(
-          "extensionUpdated",
-          "Extension updated. Reload this page.",
-          false,
-        ),
-      );
-    }
-  }
-
-  function finish(
-    entry: OpenRequest,
-    value: unknown,
-    failure?: PageRequestError,
-  ): void {
-    if (!open.has(entry.id)) {
-      return;
-    }
-    open.delete(entry.id);
-    clearTimeout(entry.timeout);
-    if (entry.abortListener) {
-      entry.signal?.removeEventListener("abort", entry.abortListener);
-      entry.abortListener = undefined;
-    }
-    if (failure) {
-      entry.reject(failure);
-    } else {
-      entry.resolve(value);
-    }
-  }
-
-  function visibilityChanged(): void {
-    hidden = document.hidden;
-    if (port && ready) {
-      post(port, { kind: "visibility", visible: !hidden });
-    }
-  }
-
-  function pageHidden(): void {
-    pageHide = true;
-    clearTimeout(reconnectTimer);
-    clearTimeout(readyTimer);
-    try {
-      port?.disconnect();
-    } catch {
-      // The port is already gone.
-    }
-    port = undefined;
-    ready = false;
-  }
-
-  function pageShown(event: PageTransitionEvent): void {
-    pageHide = false;
-    if (event.persisted && subscriptions.length) {
-      connect();
-    }
-  }
-
-  function setSubscriptions(items: { token: number; mode: Mode }[]): void {
-    ensureListeners();
+  function setSubscriptions(items: Subscription[]): void {
+    listen();
     subscriptions = items;
-    if (sameSubscriptions(lastSentSubscriptions, items)) {
-      return;
-    }
-    lastSentSubscriptions = items;
-    if (port && ready) {
-      post(port, { kind: "subscribe", items });
+    if (port) {
+      post({ kind: "subscribe", items });
     } else if (items.length) {
       connect();
     }
@@ -433,40 +346,14 @@ export function createPageClient(
   return {
     request,
     setSubscriptions,
-    onTicks(listener) {
-      tickListeners.add(listener);
-      return () => tickListeners.delete(listener);
-    },
-    onStatus(listener) {
-      statusListeners.add(listener);
-      return () => statusListeners.delete(listener);
-    },
-    onSubscribeError(listener) {
-      errorListeners.add(listener);
-      return () => errorListeners.delete(listener);
-    },
-    getStatus: () => status,
-    getSubscribeError: () => subscribeError,
+    onTicks: (listener) => void tickListeners.push(listener),
+    onStatus: (listener) => void statusListeners.push(listener),
+    onProblem: (listener) => void problemListeners.push(listener),
   };
 }
 
-function sameSubscriptions(
-  a: { token: number; mode: Mode }[],
-  b: { token: number; mode: Mode }[],
-): boolean {
-  return (
-    a.length === b.length &&
-    a.every((item, index) => {
-      const other = b[index];
-      return item.token === other?.token && item.mode === other.mode;
-    })
-  );
-}
-
-function error(
-  code: string,
-  message: string,
-  retryable: boolean,
-): PageRequestError {
-  return new PageRequestError(code, message, retryable);
+function emit<T>(listeners: ((value: T) => void)[], value: T): void {
+  for (const listener of listeners) {
+    listener(value);
+  }
 }

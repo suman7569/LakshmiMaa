@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { client } from "../shared/client";
+import { request } from "../shared/client";
 import { KiteStatusPanel } from "../shared/ui/KiteStatusPanel";
 
 type WorkerStatus = "loading" | "ready" | "error";
@@ -12,8 +12,7 @@ export function Popup() {
   const manifest = chrome.runtime.getManifest();
 
   const requestWorker = useCallback(() => {
-    void client
-      .request("ping", null, { timeoutMs: REQUEST_TIMEOUT_MS })
+    void request("ping", null, { timeoutMs: REQUEST_TIMEOUT_MS })
       .then(() => setStatus("ready"))
       .catch(() => {
         setStatus("error");

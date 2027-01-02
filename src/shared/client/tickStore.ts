@@ -2,195 +2,155 @@ import type { AppError, TickChange } from "../messages";
 import type { Mode, StreamStatus, Tick } from "../types/stream";
 import type { PageClient } from "./pageClient";
 
-type Listener = (tick: Tick | undefined) => void;
-type Use = { mode: Mode; listeners: Map<Listener, Mode> };
+type Listener = () => void;
 
+const GROUP_MS = 20;
+const RANK: Record<Mode, number> = { ltp: 1, quote: 2, full: 3 };
+
+export function higherMode(first: Mode | undefined, second: Mode): Mode {
+  return first && RANK[first] >= RANK[second] ? first : second;
+}
+
+/** The latest prices of one page, and who on the page needs them. */
 export class TickStore {
-  private readonly uses = new Map<number, Use>();
+  private readonly client: PageClient;
+  private readonly uses = new Map<number, Map<Listener, Mode>>();
   private readonly ticks = new Map<number, Tick>();
-  private subscribeTimer: ReturnType<typeof setTimeout> | undefined;
-  private lastSent: { token: number; mode: Mode }[] = [];
+  private readonly statusListeners = new Set<Listener>();
+  private readonly problemListeners = new Set<Listener>();
+  private groupTimer: ReturnType<typeof setTimeout> | undefined;
+  private sent = new Map<number, Mode>();
   private status: StreamStatus = "idle";
-  private subscribeError: AppError | undefined;
-  private statusListeners = new Set<() => void>();
-  private errorListeners = new Set<() => void>();
+  private problem: AppError | undefined;
 
-  constructor(private readonly client: PageClient) {
-    client.onTicks((full, changes) => this.apply(full, changes));
+  constructor(client: PageClient) {
+    this.client = client;
+    client.onTicks((full, changes) => this.receive(full, changes));
     client.onStatus((status) => {
       this.status = status;
       if (status === "loginNeeded") {
+        const tokens = [...this.ticks.keys()];
         this.ticks.clear();
-        for (const token of this.uses.keys()) {
-          this.emitTick(token);
-        }
+        this.notify(tokens);
       }
-      this.emitStatus();
+      call(this.statusListeners);
     });
-    client.onSubscribeError((error) => {
-      this.subscribeError = error;
-      this.emitError();
+    client.onProblem((problem) => {
+      this.problem = problem;
+      call(this.problemListeners);
     });
   }
 
-  use(token: number | undefined, mode: Mode, listener: Listener): () => void {
-    if (token === undefined) {
-      return () => undefined;
-    }
-    let use = this.uses.get(token);
-    if (!use) {
-      use = { mode, listeners: new Map() };
-      this.uses.set(token, use);
-    } else if (rank(mode) > rank(use.mode)) {
-      use.mode = mode;
-    }
-    use.listeners.set(listener, mode);
-    this.scheduleSubscriptions();
+  /** Returns a release function. A listener can use many tokens. */
+  use(token: number, mode: Mode, listener: Listener): () => void {
+    const listeners = this.uses.get(token) ?? new Map<Listener, Mode>();
+    listeners.set(listener, mode);
+    this.uses.set(token, listeners);
+    this.schedule();
     return () => {
-      use!.listeners.delete(listener);
-      if (use!.listeners.size === 0) {
-        this.uses.delete(token);
-        this.ticks.delete(token);
-        this.scheduleSubscriptions();
-        this.emitTick(token);
-      } else {
-        use!.mode = highestMode(use!.listeners);
-        this.scheduleSubscriptions();
-      }
+      listeners.delete(listener);
+      this.schedule();
     };
   }
 
-  getTick(token: number): Tick | undefined {
-    return this.ticks.get(token);
+  readonly getTick = (token: number): Tick | undefined => this.ticks.get(token);
+  readonly getStatus = (): StreamStatus => this.status;
+  readonly getProblem = (): AppError | undefined => this.problem;
+  readonly onStatus = (listener: Listener) =>
+    subscribe(this.statusListeners, listener);
+  readonly onProblem = (listener: Listener) =>
+    subscribe(this.problemListeners, listener);
+
+  /** Waits a moment, so a quick remount keeps its price and sends nothing. */
+  private schedule(): void {
+    this.groupTimer ??= setTimeout(() => {
+      this.groupTimer = undefined;
+      this.applyUses();
+    }, GROUP_MS);
   }
 
-  getStatus(): StreamStatus {
-    return this.status;
-  }
-
-  getSubscribeError(): AppError | undefined {
-    return this.subscribeError;
-  }
-
-  onStatus(listener: () => void): () => void {
-    this.statusListeners.add(listener);
-    return () => this.statusListeners.delete(listener);
-  }
-
-  onSubscribeError(listener: () => void): () => void {
-    this.errorListeners.add(listener);
-    return () => this.errorListeners.delete(listener);
-  }
-
-  private scheduleSubscriptions(): void {
-    clearTimeout(this.subscribeTimer);
-    this.subscribeTimer = setTimeout(() => {
-      this.subscribeTimer = undefined;
-      const next = Array.from(this.uses, ([token, use]) => ({
-        token,
-        mode: use.mode,
-      }));
-      const same =
-        next.length === this.lastSent.length &&
-        next.every((item, index) => {
-          const old = this.lastSent[index];
-          return old?.token === item.token && old.mode === item.mode;
-        });
-      if (same) {
-        return;
+  private applyUses(): void {
+    const next = new Map<number, Mode>();
+    for (const [token, listeners] of this.uses) {
+      let highest: Mode | undefined;
+      for (const mode of listeners.values()) {
+        highest = higherMode(highest, mode);
       }
-      this.lastSent = next;
-      this.subscribeError = undefined;
-      this.emitError();
-      this.client.setSubscriptions(next);
-    }, 20);
-  }
-
-  private apply(full: boolean, changes: TickChange[]): void {
-    const changed = new Set<number>();
-    for (const change of changes) {
-      if (!this.uses.has(change.token)) {
-        continue;
-      }
-      if (full) {
-        const tick = tickFrom(change);
-        if (tick) {
-          this.ticks.set(change.token, tick);
-        } else {
-          this.ticks.delete(change.token);
-        }
+      if (highest) {
+        next.set(token, highest);
       } else {
-        const old = this.ticks.get(change.token);
-        if (change.ltp === null) {
-          this.ticks.delete(change.token);
-        } else if (change.ltp !== undefined || old) {
-          const next = { ...(old ?? {}), ...change } as Tick;
-          if (next.ltp === undefined) {
-            continue;
-          }
-          for (const key of Object.keys(next)) {
-            if ((next as Record<string, unknown>)[key] === null) {
-              delete (next as Record<string, unknown>)[key];
-            }
-          }
-          this.ticks.set(change.token, next);
-        } else {
-          continue;
-        }
+        this.uses.delete(token);
+        this.ticks.delete(token);
       }
-      changed.add(change.token);
     }
-    for (const token of changed) {
-      this.emitTick(token);
-    }
-  }
-
-  private emitTick(token: number): void {
-    const use = this.uses.get(token);
-    if (!use) {
+    const same =
+      next.size === this.sent.size &&
+      [...next].every(([token, mode]) => this.sent.get(token) === mode);
+    if (same) {
       return;
     }
-    for (const listener of use.listeners.keys()) {
-      listener(this.ticks.get(token));
+    this.sent = next;
+    if (this.problem) {
+      this.problem = undefined;
+      call(this.problemListeners);
     }
+    this.client.setSubscriptions(
+      Array.from(next, ([token, mode]) => ({ token, mode })),
+    );
   }
 
-  private emitStatus(): void {
-    for (const listener of this.statusListeners) {
-      listener();
+  private receive(full: boolean, changes: TickChange[]): void {
+    const changed: number[] = [];
+    for (const change of changes) {
+      const { token } = change;
+      if (!this.uses.has(token)) {
+        continue;
+      }
+      const next = merge(full ? undefined : this.ticks.get(token), change);
+      if (next) {
+        this.ticks.set(token, next);
+      } else if (!this.ticks.delete(token)) {
+        continue;
+      }
+      changed.push(token);
     }
+    this.notify(changed);
   }
 
-  private emitError(): void {
-    for (const listener of this.errorListeners) {
-      listener();
+  /** Calls each listener once, also if several of its tokens changed. */
+  private notify(tokens: number[]): void {
+    const listeners = new Set<Listener>();
+    for (const token of tokens) {
+      for (const listener of this.uses.get(token)?.keys() ?? []) {
+        listeners.add(listener);
+      }
     }
+    call(listeners);
   }
 }
 
-function rank(mode: Mode): number {
-  return mode === "ltp" ? 1 : mode === "quote" ? 2 : 3;
-}
-
-function highestMode(listeners: Map<Listener, Mode>): Mode {
-  let result: Mode = "ltp";
-  for (const mode of listeners.values()) {
-    if (rank(mode) > rank(result)) {
-      result = mode;
-    }
-  }
-  return result;
-}
-
-function tickFrom(change: TickChange): Tick | undefined {
-  if (change.ltp === null || change.ltp === undefined) {
+/** A new tick, or undefined if there is no price. null clears a field. */
+function merge(old: Tick | undefined, change: TickChange): Tick | undefined {
+  const fields = { ...old, ...change };
+  if (fields.ltp === undefined || fields.ltp === null) {
     return undefined;
   }
-  const result = { ...change } as Tick;
-  for (const key of Object.keys(result)) {
-    if ((result as Record<string, unknown>)[key] === null) {
-      delete (result as Record<string, unknown>)[key];
-    }
+  return Object.fromEntries(
+    Object.entries(fields).filter(
+      ([, value]) => value !== null && value !== undefined,
+    ),
+  ) as Tick;
+}
+
+function subscribe(listeners: Set<Listener>, listener: Listener): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+function call(listeners: Set<Listener>): void {
+  for (const listener of [...listeners]) {
+    listener();
   }
-  return result;
 }

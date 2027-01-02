@@ -1,16 +1,12 @@
-import { createPageClient } from "./pageClient";
-import { TickStore } from "./tickStore";
+import { client } from "./shared";
 
-export const client = createPageClient();
-export const tickStore = new TickStore(client);
-export { createPageClient } from "./pageClient";
-export { TickStore } from "./tickStore";
+export const request = client.request;
 export { PageRequestError } from "./errors";
 export {
-  useTick,
-  useTicks,
+  useKiteStatus,
+  useRequest,
   useStreamStatus,
   useSubscribeError,
-  useRequest,
-  useKiteStatus,
+  useTick,
+  useTicks,
 } from "./hooks";
