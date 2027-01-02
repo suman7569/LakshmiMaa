@@ -16,6 +16,10 @@ type PortState = {
 
 const current = new Map<string, PortState>();
 
+export function isPageOpen(pageId: string): boolean {
+  return current.has(pageId);
+}
+
 export function startPagePorts(source: TickSource = stream): void {
   let status: StreamStatus = "idle";
   source.onStatus((next) => {
