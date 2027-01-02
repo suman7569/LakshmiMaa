@@ -94,6 +94,10 @@ describe("Kite auth", () => {
     expect(rawUrl).toContain("redirect_params=state%3D");
     expect(rawUrl).not.toContain("%25");
     expect(url.searchParams.get("api_key")).toBe("testkey12345678");
+    sessionStorage.kitePermissionBlocks = ["profile"];
+    delete sessionStorage.pendingLogin;
+    await auth.startLogin();
+    expect(sessionStorage.kitePermissionBlocks).toBeUndefined();
   });
 
   it("rebuilds status from a saved session", async () => {
@@ -162,6 +166,123 @@ describe("Kite auth", () => {
     };
     const auth = await import("./auth");
     await expect(auth.markSessionExpired()).resolves.toBeUndefined();
+    expect(sessionStorage.kiteStatus).toEqual({
+      state: "loginNeeded",
+      expired: true,
+    });
+  });
+
+  it("ends an expired stored session and gives tokenExpired without network", async () => {
+    localStorage.kiteSession = {
+      accessToken: "testtoken",
+      userId: "testuser",
+      createdAt: 1,
+      expiresAt: Date.now() - 1,
+    };
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    await import("./auth");
+    const client = await import("./kite/client");
+    await expect(client.getProfile()).rejects.toMatchObject({
+      code: "tokenExpired",
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(localStorage.kiteSession).toBeUndefined();
+    expect(sessionStorage.kiteStatus).toEqual({
+      state: "loginNeeded",
+      expired: true,
+    });
+  });
+
+  it("ends only the matching token once", async () => {
+    localStorage.kiteSession = {
+      accessToken: "testtoken",
+      userId: "testuser",
+      createdAt: 1,
+      expiresAt: Date.now() + 60_000,
+    };
+    const auth = await import("./auth");
+    await Promise.all([
+      auth.endSessionIfToken("testtoken"),
+      auth.endSessionIfToken("testtoken"),
+      auth.endSessionIfToken("testtoken"),
+      auth.endSessionIfToken("testtoken"),
+      auth.endSessionIfToken("testtoken"),
+    ]);
+    expect(localStorage.kiteSession).toBeUndefined();
+    expect(sessionStorage.kiteStatus).toEqual({
+      state: "loginNeeded",
+      expired: true,
+    });
+
+    localStorage.kiteSession = {
+      accessToken: "newtoken",
+      userId: "testuser",
+      createdAt: 1,
+      expiresAt: Date.now() + 60_000,
+    };
+    await auth.endSessionIfToken("oldtoken");
+    expect(
+      (localStorage.kiteSession as { accessToken: string }).accessToken,
+    ).toBe("newtoken");
+  });
+
+  it("queues ending a session behind another auth task", async () => {
+    localStorage.kiteSession = {
+      accessToken: "testtoken",
+      userId: "testuser",
+      createdAt: 1,
+      expiresAt: Date.now() + 60_000,
+    };
+    let resolveCreate: ((value: { id: number }) => void) | undefined;
+    create.mockImplementation(
+      () =>
+        new Promise<{ id: number }>((resolve) => {
+          resolveCreate = resolve;
+        }),
+    );
+    const auth = await import("./auth");
+    const login = auth.startLogin();
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+    let ended = false;
+    const ending = auth.endSessionIfToken("testtoken").then(() => {
+      ended = true;
+    });
+    await Promise.resolve();
+    expect(ended).toBe(false);
+    expect(localStorage.kiteSession).toBeDefined();
+    resolveCreate?.({ id: 42 });
+    await login;
+    await ending;
+    expect(ended).toBe(true);
+    expect(localStorage.kiteSession).toBeUndefined();
+  });
+
+  it("queues marking a session expired behind another auth task", async () => {
+    let resolveCreate: ((value: { id: number }) => void) | undefined;
+    create.mockImplementation(
+      () =>
+        new Promise<{ id: number }>((resolve) => {
+          resolveCreate = resolve;
+        }),
+    );
+    const auth = await import("./auth");
+    const login = auth.startLogin();
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+    let expired = false;
+    const marking = auth.markSessionExpired().then(() => {
+      expired = true;
+    });
+    await Promise.resolve();
+    expect(expired).toBe(false);
+    expect(sessionStorage.kiteStatus).not.toEqual({
+      state: "loginNeeded",
+      expired: true,
+    });
+    resolveCreate?.({ id: 42 });
+    await login;
+    await marking;
+    expect(expired).toBe(true);
     expect(sessionStorage.kiteStatus).toEqual({
       state: "loginNeeded",
       expired: true,
@@ -338,6 +459,7 @@ describe("Kite auth", () => {
       state: "error",
       code: "wrongSecret",
     });
+
     sessionStorage.pendingLogin = {
       tabId: 42,
       state: "teststate",
@@ -354,6 +476,42 @@ describe("Kite auth", () => {
       state: "error",
       code: "network",
     });
+  });
+
+  it("maps token exchange body read failures to network", async () => {
+    const auth = await import("./auth");
+    sessionStorage.pendingLogin = {
+      tabId: 42,
+      state: "teststate",
+      startedAt: Date.now(),
+    };
+    const redirect =
+      "http://127.0.0.1:5210/kite/callback?state=teststate&status=success&request_token=testrequest12345678";
+    for (const error of [
+      new DOMException("Aborted", "AbortError"),
+      new TypeError("connection lost"),
+    ]) {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => ({
+          ok: true,
+          status: 200,
+          json: async () => Promise.reject(error),
+        })),
+      );
+      sessionStorage.pendingLogin = {
+        tabId: 42,
+        state: "teststate",
+        startedAt: Date.now(),
+      };
+      await auth.handleTabUpdated(42, {
+        url: redirect,
+      } as chrome.tabs.OnUpdatedInfo);
+      expect(sessionStorage.kiteStatus).toEqual({
+        state: "error",
+        code: "network",
+      });
+    }
   });
 
   it("rebuilds status after worker reload and keeps pending login", async () => {

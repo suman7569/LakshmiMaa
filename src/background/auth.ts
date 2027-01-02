@@ -7,14 +7,13 @@ import type {
   LoginError,
   PendingLogin,
 } from "../shared/types/kite";
+import { KiteApiError } from "./kite/errors";
+import { exchangeToken, logoutSession } from "./kite/transport";
 
 z.config({ jitless: true });
 
 const FIVE_MINUTES = 5 * 60 * 1000;
-const FETCH_TIMEOUT = 15_000;
 const LOGIN_URL = "https://kite.zerodha.com/connect/login";
-const TOKEN_URL = "https://api.kite.trade/session/token";
-const LOGOUT_URL = "https://api.kite.trade/session/token";
 const sessionSchema = z
   .object({
     accessToken: z.string(),
@@ -96,6 +95,7 @@ export function startLogin(): Promise<void> {
       state,
       startedAt: Date.now(),
     };
+    await chrome.storage.session.remove("kitePermissionBlocks");
     await chrome.storage.session.set({ pendingLogin });
     await setStatus({ state: "connecting" });
     let tab: chrome.tabs.Tab;
@@ -122,20 +122,7 @@ export function logout(): Promise<void> {
     const keys = await getKiteKeys();
     try {
       if (session && keys) {
-        const params = new URLSearchParams({
-          api_key: keys.apiKey,
-          access_token: session.accessToken,
-        });
-        await fetchWithTimeout(
-          `${LOGOUT_URL}?${params.toString()}`,
-          {
-            method: "DELETE",
-            headers: { "X-Kite-Version": "3" },
-            credentials: "omit",
-            cache: "no-store",
-          },
-          FETCH_TIMEOUT,
-        );
+        await logoutSession(keys.apiKey, session.accessToken);
       }
     } catch {
       // Logout always clears local state, even if Kite cannot be reached.
@@ -196,8 +183,42 @@ export async function getStatus(): Promise<KiteStatus> {
 }
 
 export async function markSessionExpired(): Promise<void> {
-  await setStatus({ state: "loginNeeded", expired: true });
-  await chrome.storage.local.remove("kiteSession");
+  await enqueue(async () => {
+    await setStatus({ state: "loginNeeded", expired: true });
+    await chrome.storage.local.remove("kiteSession");
+  });
+}
+
+export async function getApiSession(endpoint = "session"): Promise<{
+  apiKey: string;
+  accessToken: string;
+  createdAt: number;
+} | null> {
+  const keys = await getKiteKeys();
+  const session = await readSession();
+  if (!keys || !session) {
+    return null;
+  }
+  if (session.expiresAt <= Date.now()) {
+    await markSessionExpired();
+    throw new KiteApiError("tokenExpired", endpoint, false);
+  }
+  return {
+    apiKey: keys.apiKey,
+    accessToken: session.accessToken,
+    createdAt: session.createdAt,
+  };
+}
+
+export function endSessionIfToken(token: string): Promise<void> {
+  return enqueue(async () => {
+    const session = await readSession();
+    if (session?.accessToken !== token) {
+      return;
+    }
+    await chrome.storage.local.remove("kiteSession");
+    await setStatus({ state: "loginNeeded", expired: true });
+  });
 }
 
 export async function handleTabUpdated(
@@ -260,40 +281,28 @@ export async function handleTabUpdated(
       const checksum = await sha256(
         `${keys.apiKey}${requestToken}${keys.apiSecret}`,
       );
-      let response: Response;
+      let exchange:
+        | {
+            status: number;
+            ok: boolean;
+            json: unknown;
+          }
+        | undefined;
       try {
-        const body = new URLSearchParams({
-          api_key: keys.apiKey,
-          request_token: requestToken,
-          checksum,
-        });
-        response = await fetchWithTimeout(
-          TOKEN_URL,
-          {
-            method: "POST",
-            headers: {
-              "X-Kite-Version": "3",
-              "Content-Type": "application/x-www-form-urlencoded",
-            },
-            credentials: "omit",
-            cache: "no-store",
-            body,
-          },
-          FETCH_TIMEOUT,
-        );
+        exchange = await exchangeToken(keys.apiKey, requestToken, checksum);
       } catch {
         await fail("network");
         return;
       }
-      if ([502, 503, 504].includes(response.status)) {
+      if ([502, 503, 504].includes(exchange.status)) {
         await fail("network");
         return;
       }
-      if (!response.ok) {
-        await fail(mapKiteError(await safeJson(response)));
+      if (!exchange.ok) {
+        await fail(mapKiteError(exchange.json));
         return;
       }
-      const parsed = tokenResponseSchema.safeParse(await safeJson(response));
+      const parsed = tokenResponseSchema.safeParse(exchange.json);
       if (!parsed.success) {
         await fail("unknown");
         return;
@@ -401,28 +410,6 @@ function mapKiteError(value: unknown): LoginError {
     return "tokenExpired";
   }
   return "unknown";
-}
-
-async function safeJson(response: Response): Promise<unknown> {
-  try {
-    return await response.json();
-  } catch {
-    return undefined;
-  }
-}
-
-async function fetchWithTimeout(
-  url: string,
-  init: RequestInit,
-  timeout: number,
-): Promise<Response> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout);
-  try {
-    return await fetch(url, { ...init, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 async function tabExists(tabId: number): Promise<boolean> {

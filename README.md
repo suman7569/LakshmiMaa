@@ -84,6 +84,27 @@ begins. After expiry, log in again.
 - After worker changes, reload the extension, then reopen the popup.
 - If a watch build is running, wait for it to finish before reloading.
 
+## Read-only Kite API client
+
+Only the background worker may call the read-only Kite API client. Pages ask
+the worker for status and actions; they must not import the client or access
+the stored access token.
+
+```ts
+import { getProfile } from "./background/kite/client";
+
+const profile = await getProfile();
+```
+
+The client exports `getProfile`, `getPositions`, `getQuotes`,
+`getHistorical`, and `getInstrumentsCsv`. Add a read-only endpoint by adding a
+fixed path and public function in `client.ts`, a Zod schema in `schemas.ts`,
+and a low-level request in `transport.ts`. Do not expose paths or methods to
+callers.
+
+If Chrome stops the worker, pages must ask the worker for status again. The
+worker rebuilds status from local and session storage.
+
 ## Common problems
 
 - **Extension does not load:** confirm `dist/manifest.json` exists and
