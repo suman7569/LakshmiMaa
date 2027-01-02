@@ -1,5 +1,6 @@
 import type { AppRequest, AppResponse } from "../shared/types";
 import * as kiteClient from "./kite/client";
+import * as instruments from "./instruments";
 import {
   discardExchange,
   getStatus,
@@ -67,6 +68,7 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
 if (import.meta.env.MODE === "development") {
   const debugGlobal = globalThis as typeof globalThis & {
     kiteDebug?: typeof kiteClient;
+    instrumentsDebug?: typeof instruments;
   };
   debugGlobal.kiteDebug = {
     getProfile: kiteClient.getProfile,
@@ -75,6 +77,7 @@ if (import.meta.env.MODE === "development") {
     getHistorical: kiteClient.getHistorical,
     getInstrumentsCsv: kiteClient.getInstrumentsCsv,
   };
+  debugGlobal.instrumentsDebug = instruments;
 }
 
 function isPing(message: unknown): message is AppRequest {

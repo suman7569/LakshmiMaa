@@ -116,6 +116,38 @@ If Chrome stops the worker, pages must request their data again. A page that
 needs status must ask the worker for status again; the worker rebuilds status
 from local and session storage.
 
+## Instrument lists and option chains
+
+The background worker turns Kite's daily instrument CSV files into local
+IndexedDB lookups. It downloads at most once per exchange for each data day.
+A data day starts at 8:30 AM IST; before 8:30 the data day is the previous IST
+date. The rule uses UTC arithmetic and does not depend on the computer's time
+zone.
+
+If the current data day is saved, the worker uses it without calling Kite,
+even after Chrome restarts or when logged out. If a download fails and old
+data exists, the worker returns stale status with the old data day and count.
+The old data remains usable for lookups. A failed download or bad file waits
+60 seconds before another Kite call; a new login retries immediately.
+
+- `ensureInstruments(exchanges?)` loads requested exchanges (all four by
+  default) and reports empty/loading/ready/stale/error status.
+- `getUnderlyings()` returns known spot instruments for names with current
+  options.
+- `getExpiries(exchange, name)` returns current option expiries.
+- `getChain(exchange, name, expiry)` returns the spot and strike rows.
+- `getById(id)` resolves an instrument by `EXCHANGE:SYMBOL`.
+- `getByToken(token)` resolves the contract for the current file.
+- `search(text, limit?)` searches symbols and names.
+
+The index-name mapping is in `src/shared/config/indexNames.ts`. It maps
+NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY, SENSEX and BANKEX to their real spot
+symbols. Other NFO names use NSE:<name>; other BFO names use BSE:<name>.
+
+Instrument tokens are valid only for the current Kite file. They must not be
+stored as permanent IDs. Use `EXCHANGE:SYMBOL` for permanent references and
+re-resolve tokens when a new file is loaded.
+
 ## Common problems
 
 - **Extension does not load:** confirm `dist/manifest.json` exists and
