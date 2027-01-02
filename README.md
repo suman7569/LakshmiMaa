@@ -116,6 +116,65 @@ If Chrome stops the worker, pages must request their data again. A page that
 needs status must ask the worker for status again; the worker rebuilds status
 from local and session storage.
 
+## Live prices
+
+The background worker holds one WebSocket to Kite. Pages never connect to Kite
+and never see the access token. The code is in `src/background/stream/`.
+
+```ts
+import { getLatest, onTicks, setSubscriptions } from "./background/stream";
+
+setSubscriptions("dashboard-1", [{ token: 256265, mode: "quote" }]);
+const stop = onTicks((ticks) => console.log(ticks));
+```
+
+**Owners and modes.** Every subscription has an owner, such as one open page.
+`setSubscriptions` replaces the full list of that owner, and `removeOwner`
+removes it. If owners want different modes for one token, the highest wins:
+`ltp`, then `quote`, then `full`. Changes are sent in groups, 200 ms after the
+first one. More than 3,000 different tokens, or a token or mode that is not
+supported, throws a `StreamError` and changes nothing.
+
+**Status values**
+
+- `idle` — nothing is subscribed. The socket closes 60 seconds after the last
+  subscription ends.
+- `connecting` — the first connection is being made.
+- `live` — messages arrive. Having no ticks after market close is normal.
+- `reconnecting` — the connection was lost and is tried again.
+- `loginNeeded` — there is no valid login. Nothing is tried until the next one.
+- `error` — five connections in a row failed although the login works. It is
+  still tried again. Check if another tool uses the same API key.
+
+**Reconnecting.** A connection without any message for 10 seconds is replaced.
+The waits are 1, 2, 4, 8, 16 and then 30 seconds, up to 10% shorter at random.
+They start again at 1 after 30 stable seconds. After every two failed
+connections, `getProfile()` checks the login. All subscriptions are sent again
+after a reconnect.
+
+**Ticks.** `onTicks` passes on each tick as it arrived, so fields that Kite did
+not send are missing. `getLatest` returns the newest known value of every field,
+so an `ltp` update does not remove a known OI or depth. Times are in
+milliseconds.
+
+Tokens can point to another contract after expiry. Look them up again with
+`getById("EXCHANGE:SYMBOL")` after a new instrument file is loaded.
+
+**Record and replay.** This works in a development build only
+(`npx vite build --mode development`), in the console of the service worker:
+
+```js
+streamDebug.startRecording();
+await streamDebug.stopRecording("monday"); // { frames, bytes, full }
+await streamDebug.startReplay("monday", { speed: 1 }); // 0 = without waiting
+streamDebug.stopReplay();
+```
+
+`listRecordings`, `deleteRecording`, `exportRecording` and `importRecording`
+manage recordings. They contain market packets only: no orders, keys or tokens.
+A recording stops at 20 MB. During a replay the status is `idle` and nothing
+connects to Kite. Keep full recordings out of git; `recordings/` is ignored.
+
 ## Instrument lists and option chains
 
 The background worker turns Kite's daily instrument CSV files into local
