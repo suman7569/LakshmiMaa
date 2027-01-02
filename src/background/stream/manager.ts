@@ -3,6 +3,7 @@ import { getProfile } from "../kite/client";
 import { KiteApiError } from "../kite/errors";
 import { parseMessage, mergeTick } from "./parser";
 import {
+  currentSent,
   closeAttempt,
   openAttempt,
   sendSubscriptions,
@@ -51,19 +52,22 @@ let livenessTimer: ReturnType<typeof setTimeout> | undefined;
 let idleTimer: ReturnType<typeof setTimeout> | undefined;
 let groupTimer: ReturnType<typeof setTimeout> | undefined;
 let keepAliveTimer: ReturnType<typeof setInterval> | undefined;
-let profileRunning = false;
+let profileRunningGeneration = -1;
+let profileGeneration = 0;
 let profileSucceeded = false;
 let loginNeeded = false;
 let sessionToken = "";
 let replaying = false;
 let stableTimer: ReturnType<typeof setTimeout> | undefined;
+let desiredCache = getDesired();
 
 export function setSubscriptions(
   ownerId: string,
   items: SubscriptionItem[],
 ): void {
   setOwnerSubscriptions(ownerId, items);
-  const desired = getDesired();
+  desiredCache = getDesired();
+  const desired = desiredCache;
   for (const token of latest.keys()) {
     if (!desired.has(token)) {
       latest.delete(token);
@@ -86,6 +90,7 @@ function startStableReset(): void {
 
 export function removeOwner(ownerId: string): void {
   removeOwnerInternal(ownerId);
+  desiredCache = getDesired();
   scheduleGroup();
 }
 
@@ -100,7 +105,11 @@ export function onTicks(callback: (ticks: Tick[]) => void): () => void {
 
 export function onStatus(callback: (status: StreamStatus) => void): () => void {
   statusCallbacks.add(callback);
-  callback(status);
+  try {
+    callback(status);
+  } catch {
+    // One callback failure does not stop others.
+  }
   return () => statusCallbacks.delete(callback);
 }
 
@@ -109,6 +118,10 @@ export function getStreamStats(): Stats {
 }
 
 export function sessionChanged(): void {
+  attemptNumber += 1;
+  profileGeneration += 1;
+  profileRunningGeneration = -1;
+  profileSucceeded = false;
   closeCurrent();
   clearTimers();
   latest.clear();
@@ -116,6 +129,11 @@ export function sessionChanged(): void {
   waitIndex = 0;
   loginNeeded = false;
   sessionToken = "";
+  desiredCache = getDesired();
+  if (replaying) {
+    syncKeepAlive();
+    return;
+  }
   if (getDesired().size) {
     wanted = true;
     setStatus("connecting");
@@ -124,23 +142,35 @@ export function sessionChanged(): void {
     wanted = false;
     setStatus("idle");
   }
+  syncKeepAlive();
 }
 
 export function logoutStarted(): void {
+  attemptNumber += 1;
+  profileGeneration += 1;
+  profileRunningGeneration = -1;
+  profileSucceeded = false;
   wanted = false;
   closeCurrent();
   clearTimers();
   latest.clear();
   loginNeeded = true;
   setStatus(getDesired().size ? "loginNeeded" : "idle");
+  syncKeepAlive();
 }
 
 export function startStreamRecording(): void {
   startRecording();
 }
 
-export async function stopStreamRecording(name: string): Promise<void> {
-  await stopRecording(name);
+export async function stopStreamRecording(
+  name: string,
+): Promise<{
+  frames: { at: number; base64: string }[];
+  bytes: number;
+  full: boolean;
+}> {
+  return stopRecording(name);
 }
 
 export function listStreamRecordings(): Promise<string[]> {
@@ -165,44 +195,58 @@ export function importStreamRecording(
 export function startStreamReplay(
   name: string,
   options: { speed: number },
-): void {
+): Promise<void> {
+  if (replaying) {
+    return Promise.reject(new Error("A replay is already running."));
+  }
   replaying = true;
+  attemptNumber += 1;
   wanted = false;
   closeCurrent();
   clearTimers();
   latest.clear();
   setStatus("idle");
-  void replayFrames(name, options, (data, at) => {
+  syncKeepAlive();
+  return replayFrames(name, options, (data, at) => {
     handleData(data, at);
-  }).then(() => {
-    replaying = false;
-    latest.clear();
-    if (getDesired().size) {
-      wanted = true;
-      setStatus("connecting");
-      void startAttempt();
-    } else {
-      setStatus("idle");
-    }
-  });
+  })
+    .then(() => {
+      replaying = false;
+      latest.clear();
+      if (getDesired().size) {
+        wanted = true;
+        setStatus("connecting");
+        void startAttempt();
+      } else {
+        setStatus("idle");
+      }
+    })
+    .catch((error) => {
+      replaying = false;
+      latest.clear();
+      if (getDesired().size) {
+        wanted = true;
+        setStatus("connecting");
+        void startAttempt();
+      } else {
+        setStatus("idle");
+      }
+      syncKeepAlive();
+      throw error;
+    });
 }
 
 export function stopStreamReplay(): void {
   stopReplay();
   replaying = false;
   latest.clear();
-  if (getDesired().size) {
-    wanted = true;
-    setStatus("connecting");
-    void startAttempt();
-  } else {
-    setStatus("idle");
-  }
+  syncKeepAlive();
 }
 
 function removeOwnerInternal(ownerId: string): void {
   removeSubscriptionOwner(ownerId);
-  const desired = getDesired();
+  desiredCache = getDesired();
+  const desired = desiredCache;
   for (const token of latest.keys()) {
     if (!desired.has(token)) {
       latest.delete(token);
@@ -211,15 +255,30 @@ function removeOwnerInternal(ownerId: string): void {
 }
 
 function scheduleGroup(): void {
+  if (loginNeeded || replaying) {
+    return;
+  }
   if (groupTimer) {
-    clearTimeout(groupTimer);
+    if (desiredCache.size > 0 && idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+    return;
   }
   groupTimer = setTimeout(() => {
     groupTimer = undefined;
-    const desired = getDesired();
+    const desired = desiredCache;
     if (!desired.size) {
       if (attempt?.socket.readyState === WebSocket.OPEN) {
+        const plan = difference(new Map(), currentSent());
+        sendPlan(attempt.socket, plan);
+        markSent(new Map());
+        if (idleTimer) clearTimeout(idleTimer);
         idleTimer = setTimeout(() => {
+          if (getDesired().size) {
+            return;
+          }
+          attemptNumber += 1;
           wanted = false;
           closeCurrent();
           clearTimers();
@@ -298,6 +357,11 @@ async function startAttempt(): Promise<void> {
       closeCurrent();
       clearTimers();
       setStatus(getDesired().size ? "loginNeeded" : "idle");
+    } else {
+      failedInRow += 1;
+      stats.reconnects += 1;
+      setStatus("reconnecting");
+      scheduleRetry(false);
     }
     return;
   }
@@ -323,7 +387,9 @@ function handleData(data: unknown, at: number): void {
   }
   if (typeof data === "string") {
     stats.textMessages += 1;
-    if (status !== "live") {
+    failedInRow = 0;
+    profileSucceeded = false;
+    if (!replaying && status !== "live") {
       setStatus("live");
       startStableReset();
     }
@@ -339,7 +405,7 @@ function handleData(data: unknown, at: number): void {
   const parsed = parseMessage(data, at);
   stats.ignored += parsed.ignored;
   stats.bad += parsed.bad;
-  const desired = getDesired();
+  const desired = desiredCache;
   const ticks = replaying
     ? parsed.ticks
     : parsed.ticks.filter((tick) => desired.has(tick.token));
@@ -355,7 +421,9 @@ function handleData(data: unknown, at: number): void {
       }
     }
   }
-  if (status !== "live") {
+  if (!replaying && status !== "live") {
+    failedInRow = 0;
+    profileSucceeded = false;
     setStatus("live");
     startStableReset();
   }
@@ -369,8 +437,19 @@ function failed(item: Attempt): void {
     clearTimeout(stableTimer);
     stableTimer = undefined;
   }
-  failedInRow += 1;
   stats.reconnects += 1;
+  if (status === "error") {
+    scheduleRetry(!item.firstMessage, item);
+    return;
+  }
+  if (item.firstMessage) {
+    failedInRow = 0;
+    profileSucceeded = false;
+    setStatus("reconnecting");
+    scheduleRetry(false);
+    return;
+  }
+  failedInRow += 1;
   setStatus("reconnecting");
   if (failedInRow % 2 === 0) {
     void profileCheck();
@@ -397,10 +476,11 @@ function scheduleRetry(failedConnection: boolean, item?: Attempt): void {
 }
 
 async function profileCheck(): Promise<void> {
-  if (profileRunning || status === "live") {
+  const generation = profileGeneration;
+  if (profileRunningGeneration === generation || status === "live") {
     return;
   }
-  profileRunning = true;
+  profileRunningGeneration = generation;
   const tokenAtStart = sessionToken;
   try {
     await getProfile();
@@ -426,7 +506,9 @@ async function profileCheck(): Promise<void> {
       setStatus(getDesired().size ? "loginNeeded" : "idle");
     }
   } finally {
-    profileRunning = false;
+    if (profileGeneration === generation) {
+      profileRunningGeneration = -1;
+    }
   }
 }
 
@@ -490,20 +572,28 @@ function setStatus(value: StreamStatus): void {
   }
   status = value;
   for (const callback of Array.from(statusCallbacks)) {
-    callback(value);
+    try {
+      callback(value);
+    } catch {
+      // One callback failure does not stop others.
+    }
   }
-  if (value === "live") {
-    if (keepAliveTimer) clearInterval(keepAliveTimer);
-    keepAliveTimer = undefined;
-  } else if (value === "idle" || value === "loginNeeded") {
-    if (keepAliveTimer) clearInterval(keepAliveTimer);
-    keepAliveTimer = undefined;
-  } else if (
-    (value === "connecting" || value === "reconnecting") &&
-    !keepAliveTimer
-  ) {
+  syncKeepAlive();
+}
+
+function syncKeepAlive(): void {
+  const shouldRun =
+    desiredCache.size > 0 &&
+    status !== "live" &&
+    status !== "idle" &&
+    status !== "loginNeeded" &&
+    !replaying;
+  if (shouldRun && !keepAliveTimer) {
     keepAliveTimer = setInterval(() => {
-      void chrome.runtime.getPlatformInfo();
+      void chrome.runtime.getPlatformInfo().catch(() => undefined);
     }, 20_000);
+  } else if (!shouldRun && keepAliveTimer) {
+    clearInterval(keepAliveTimer);
+    keepAliveTimer = undefined;
   }
 }
