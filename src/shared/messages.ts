@@ -134,6 +134,7 @@ export const workerMessageSchema = z.union([
 ]);
 
 export type PingOutput = { version: string };
+export type CandleStorageOutput = { bytes: number; instruments: number };
 export type RequestDefinition<I, O> = {
   input: z.ZodType<I>;
   output: O;
@@ -145,6 +146,16 @@ export const requestDefinitions = {
   ping: {
     input: z.null(),
     output: null as unknown as PingOutput,
+    safeToRepeat: true,
+  },
+  getCandleStorageInfo: {
+    input: z.null(),
+    output: null as unknown as CandleStorageOutput,
+    safeToRepeat: true,
+  },
+  clearCandles: {
+    input: z.null(),
+    output: null,
     safeToRepeat: true,
   },
 } satisfies Record<string, RequestDefinition<unknown, unknown>>;

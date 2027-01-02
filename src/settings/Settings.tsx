@@ -8,6 +8,7 @@ import {
 import { KITE_REDIRECT_URL } from "../shared/kite/config";
 import type { KiteKeysView } from "../shared/types/kite";
 import { PageShell } from "../shared/ui/PageShell";
+import { CandleStorage } from "./CandleStorage";
 
 type LoadState =
   | { phase: "loading" }
@@ -211,6 +212,7 @@ export function Settings() {
             />
           )}
       </section>
+      <CandleStorage />
     </PageShell>
   );
 }

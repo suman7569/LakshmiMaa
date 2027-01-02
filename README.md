@@ -37,6 +37,7 @@ Then reload the extension. Keep `kiteDebug` out of the production build.
 - `popup.html`, `dashboard.html`, `settings.html` — three Vite HTML entries.
 - `scripts/check-dist.mjs` — verifies files named by `dist/manifest.json`.
 - `src/background/` — module service worker.
+- `src/background/candles/` — past candles: download, checks and storage.
 - `src/popup/`, `src/dashboard/`, `src/settings/` — React page entries.
 - `src/shared/types/` — request and response types.
 - `src/shared/maths/` — reserved shared math module.
@@ -258,6 +259,68 @@ symbols. Other NFO names use NSE:<name>; other BFO names use BSE:<name>.
 Instrument tokens are valid only for the current Kite file. They must not be
 stored as permanent IDs. Use `EXCHANGE:SYMBOL` for permanent references and
 re-resolve tokens when a new file is loaded.
+
+## Past candles
+
+`getCandles` in `src/background/candles` returns candles for an instrument, an
+interval and a time range. It runs in the worker.
+
+```ts
+import { getCandles } from "./candles";
+
+const result = await getCandles(
+  { instrumentId: "NSE:INFY", interval: "5minute", from, to },
+  { signal, onProgress: show, pageId },
+);
+```
+
+`from` is included and `to` is not. Both are UTC milliseconds, and the time of a
+candle is its start. Problems are in the result: `complete` is false, `missing`
+lists the ranges without good data, and `error` has a message for the user. Only
+a wrong request and a cancel (`code: "cancelled"`) reject.
+
+**Saved data**
+
+- Candles are saved in IndexedDB under `EXCHANGE:SYMBOL`, never under the token.
+  Intraday candles are saved by IST day and daily candles by year.
+- Saved candles arrive first through `onProgress`. Then only missing days are
+  downloaded, the newest first. Two screens that need the same days share one
+  request. At most three requests of one call wait at Kite.
+- A day without candles is saved as empty, so weekends and holidays are not
+  requested again. A failed request never saves an empty day.
+- A day with a bad row is returned without that row, but it is not saved. The
+  next call downloads it again.
+- The most days in one request are in `src/shared/config/candles.ts`. They come
+  from the Kite forum, not from the main docs.
+
+**Today**
+
+Today can still change, so every call reads it again from the last two saved
+candles. On a later IST date the day is downloaded once more in full and becomes
+final. Live candles from ticks are not part of this service.
+
+**Splits and bonuses**
+
+Daily downloads of NSE and BSE overlap a few saved days. If those prices no
+longer match, all saved candles of that instrument are cleared and downloaded
+again. Intraday candles alone cannot show this: an old split is found only when
+daily candles are requested.
+
+**Expired contracts**
+
+Kite has no candles for a contract that left its list. Saved days are still
+returned, with a message for the rest.
+
+**Storage**
+
+The limit is 250 MB. After a download the least recently used records are
+removed first. Running requests and the last 100 series of each open page are
+kept; pass `pageId` from the request handler for this. The list of open pages is
+in memory, so it starts empty after Chrome stops the worker.
+
+To clear everything, open **Settings → Saved candles → Clear saved candles**. In
+the worker, `clearCandles("NSE:INFY")` clears one instrument. Logging out keeps
+the candles. The size in Settings is an estimate.
 
 ## Common problems
 

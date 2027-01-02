@@ -1,4 +1,5 @@
 import type { AppRequest, AppResponse } from "../shared/types";
+import * as candles from "./candles";
 import * as kiteClient from "./kite/client";
 import * as instruments from "./instruments";
 import * as stream from "./stream";
@@ -17,6 +18,11 @@ startPagePorts();
 registerRequest("ping", () => ({
   version: chrome.runtime.getManifest().version,
 }));
+registerRequest("getCandleStorageInfo", () => candles.getCandleStorageInfo());
+registerRequest("clearCandles", async () => {
+  await candles.clearCandles();
+  return null;
+});
 
 void chrome.storage.local
   .setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" })
@@ -69,6 +75,7 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
 
 if (import.meta.env.MODE === "development") {
   const debugGlobal = globalThis as typeof globalThis & {
+    candlesDebug?: typeof candles;
     kiteDebug?: typeof kiteClient;
     instrumentsDebug?: typeof instruments;
     streamDebug?: typeof stream;
@@ -80,6 +87,7 @@ if (import.meta.env.MODE === "development") {
     getHistorical: kiteClient.getHistorical,
     getInstrumentsCsv: kiteClient.getInstrumentsCsv,
   };
+  debugGlobal.candlesDebug = candles;
   debugGlobal.instrumentsDebug = instruments;
   debugGlobal.streamDebug = stream;
 }
