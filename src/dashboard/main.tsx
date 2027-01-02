@@ -12,7 +12,7 @@ if (!rootElement) {
 
 createRoot(rootElement).render(
   <StrictMode>
-    <PageShell title="Dashboard">
+    <PageShell title="Dashboard" current="dashboard">
       <KiteStatusPanel />
       <EmptyState text="Dashboard is ready for future content." />
     </PageShell>
