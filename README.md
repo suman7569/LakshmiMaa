@@ -116,6 +116,58 @@ If Chrome stops the worker, pages must request their data again. A page that
 needs status must ask the worker for status again; the worker rebuilds status
 from local and session storage.
 
+## Talking to the worker from a page
+
+Pages use `src/shared/client/`. It holds one port to the worker, reconnects when
+it must, and does nothing until the first use.
+
+**Add a request**
+
+1. Add a definition to `requestDefinitions` in `src/shared/messages.ts`: the Zod
+   schema of the input, the type of the output, and `safeToRepeat`.
+2. Register the handler in the worker with `handleRequest` from
+   `src/background/pages`. It gets the checked input and `{ signal, pageId }`.
+   Throw a `RequestError` for a message that the user may read. Every other
+   error reaches the page as "Something went wrong."
+3. Use it in a page:
+
+```tsx
+import { request, useRequest } from "../shared/client";
+
+const { data, error, loading, retry } = useRequest("ping", null);
+const { version } = await request("ping", null, { timeoutMs: 2_000 });
+```
+
+`safeToRepeat` is true only if sending the request twice does no harm. After a
+lost connection such a request is sent once more. Any other request, such as a
+save or a delete, fails with `connectionLost` and is never sent again. The time
+limit is 30 seconds. Inputs and outputs must be plain JSON. Never add a request
+that returns the API secret or the access token.
+
+**Show live prices**
+
+```tsx
+import { useTick, useTicks } from "../shared/client";
+
+const nifty = useTick(256265, "quote"); // undefined until a price is known
+const all = useTicks([
+  { token: 256265, mode: "ltp" },
+  { token: 408065, mode: "ltp" },
+]);
+```
+
+A component renders again only when one of its own tokens changes. Several
+components can use the same token. `useStreamStatus`, `useSubscribeError` and
+`useKiteStatus` give the state of the connection and of the login.
+
+The worker sends only changed values, every 500 ms, or every 2 seconds to a
+hidden page. **Prices in between are skipped.** Order flow, alerts and candles
+must read every tick in the worker with `onTicks`.
+
+**When Chrome stops the worker**, a page with live prices or open requests
+connects again within about 3 seconds and sends its full list. An idle page
+leaves the worker asleep, and so does a page that waits for a login.
+
 ## Live prices
 
 The background worker holds one WebSocket to Kite. Pages never connect to Kite

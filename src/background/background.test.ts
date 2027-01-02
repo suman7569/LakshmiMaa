@@ -7,6 +7,18 @@ type MessageListener = (
 ) => void | boolean;
 
 let listener: MessageListener | undefined;
+let connectListener:
+  | ((port: {
+      name: string;
+      sender?: { id?: string; url?: string };
+      postMessage: (message: unknown) => void;
+      disconnect: () => void;
+      onMessage: {
+        addListener: (listener: (message: unknown) => void) => void;
+      };
+      onDisconnect: { addListener: (listener: () => void) => void };
+    }) => void)
+  | undefined;
 const setAccessLevel = vi.fn(() => Promise.resolve());
 
 beforeEach(() => {
@@ -14,10 +26,17 @@ beforeEach(() => {
   vi.resetModules();
   vi.stubGlobal("chrome", {
     runtime: {
+      id: "test",
       getManifest: () => ({ version: "0.1.0" }),
+      getURL: (path: string) => `chrome-extension://test/${path}`,
       onMessage: {
         addListener: (addedListener: MessageListener) => {
           listener = addedListener;
+        },
+      },
+      onConnect: {
+        addListener: (addedListener: typeof connectListener) => {
+          connectListener = addedListener;
         },
       },
     },
@@ -51,20 +70,38 @@ describe("background worker", () => {
       accessLevel: "TRUSTED_CONTEXTS",
     });
   });
-  it("responds to PING with PONG and the manifest version", async () => {
+  it("responds to ping through a page port with the manifest version", async () => {
     await import("./background");
-    const sendResponse = vi.fn();
-
-    listener?.(
-      { type: "PING" },
-      {} as chrome.runtime.MessageSender,
-      sendResponse,
-    );
-
-    expect(sendResponse).toHaveBeenCalledWith({
-      type: "PONG",
-      version: "0.1.0",
+    let messageListener: ((message: unknown) => void) | undefined;
+    const messages: unknown[] = [];
+    const port = {
+      name: "page",
+      sender: { id: "test", url: "chrome-extension://test/" },
+      postMessage: (message: unknown) => messages.push(message),
+      disconnect: vi.fn(),
+      onMessage: {
+        addListener: (addedListener: (message: unknown) => void) => {
+          messageListener = addedListener;
+        },
+      },
+      onDisconnect: { addListener: vi.fn() },
+    };
+    connectListener?.(port);
+    messageListener?.({ kind: "hello", protocol: 1, pageId: "page" });
+    messageListener?.({
+      kind: "request",
+      id: "request",
+      name: "ping",
+      payload: null,
     });
+    await vi.waitFor(() =>
+      expect(messages.at(-1)).toEqual({
+        kind: "reply",
+        id: "request",
+        ok: true,
+        data: { version: "0.1.0" },
+      }),
+    );
   });
 
   it("ignores unknown messages", async () => {

@@ -174,12 +174,6 @@ function subscriptionsChanged(): void {
   if (replay === "running") {
     return;
   }
-  const desired = getDesired();
-  for (const token of latest.keys()) {
-    if (!desired.has(token)) {
-      latest.delete(token);
-    }
-  }
   if (loginNeeded) {
     showStopped();
     return;
@@ -189,6 +183,12 @@ function subscriptionsChanged(): void {
 
 function applySubscriptions(): void {
   groupTimer = undefined;
+  const desired = getDesired();
+  for (const token of latest.keys()) {
+    if (!desired.has(token)) {
+      latest.delete(token);
+    }
+  }
   const wanted = getDesired().size > 0;
   if (wanted) {
     clearTimeout(idleTimer);

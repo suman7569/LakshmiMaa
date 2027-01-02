@@ -11,6 +11,12 @@ import {
   logout,
   startLogin,
 } from "./auth";
+import { handleRequest as registerRequest, startPagePorts } from "./pages";
+
+startPagePorts();
+registerRequest("ping", () => ({
+  version: chrome.runtime.getManifest().version,
+}));
 
 void chrome.storage.local
   .setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" })
@@ -19,14 +25,6 @@ void chrome.storage.local
 chrome.runtime.onMessage.addListener(
   (message: unknown, sender, sendResponse) => {
     if (sender.id !== chrome.runtime.id) {
-      return;
-    }
-    if (isPing(message)) {
-      const response: AppResponse = {
-        type: "PONG",
-        version: chrome.runtime.getManifest().version,
-      };
-      sendResponse(response);
       return;
     }
     if (!isAppRequest(message)) {
@@ -86,15 +84,6 @@ if (import.meta.env.MODE === "development") {
   debugGlobal.streamDebug = stream;
 }
 
-function isPing(message: unknown): message is AppRequest {
-  return (
-    typeof message === "object" &&
-    message !== null &&
-    "type" in message &&
-    message.type === "PING"
-  );
-}
-
 function isAppRequest(message: unknown): message is AppRequest {
   return (
     typeof message === "object" &&
@@ -119,5 +108,5 @@ async function handleRequest(message: AppRequest): Promise<AppResponse> {
   if (message.type === "KITE_GET_STATUS") {
     return { type: "KITE_STATUS", status: await getStatus() };
   }
-  return { type: "PONG", version: chrome.runtime.getManifest().version };
+  return { type: "KITE_ACTION_DONE" };
 }
