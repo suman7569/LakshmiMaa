@@ -72,7 +72,7 @@ function onMessage(
     current.set(parsed.data.pageId, state);
     if (old && old !== state) {
       abortAll(old);
-      old.tickFeed?.close();
+      old.tickFeed?.close(false);
       old.port.disconnect();
     }
     send(state, { kind: "ready", protocol: 1 });
@@ -117,10 +117,13 @@ function request(
     signal: controller.signal,
     pageId: state.pageId ?? "",
   }).then((reply) => {
-    if (state.running.get(id) !== controller || controller.signal.aborted) {
+    if (state.running.get(id) !== controller) {
       return;
     }
     state.running.delete(id);
+    if (controller.signal.aborted) {
+      return;
+    }
     send(state, {
       kind: "reply",
       id,

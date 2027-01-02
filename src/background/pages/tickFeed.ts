@@ -20,7 +20,7 @@ export type TickSource = {
 type Feed = {
   subscribe(items: { token: number; mode: Mode }[]): void;
   visibility(visible: boolean): void;
-  close(): void;
+  close(removeOwner?: boolean): void;
 };
 
 type GlobalState = {
@@ -88,8 +88,8 @@ export function createTickFeed(
     visibility(visible) {
       visibility(state, visible);
     },
-    close() {
-      close(state, global!);
+    close(removeOwner = true) {
+      close(state, global!, removeOwner);
     },
   };
 }
@@ -98,6 +98,9 @@ function subscribe(
   state: FeedState,
   items: { token: number; mode: Mode }[],
 ): void {
+  if (state.closed) {
+    return;
+  }
   const next = normalize(items);
   const old = state.items;
   try {
@@ -170,6 +173,9 @@ function checkAll(state: FeedState): void {
 }
 
 function visibility(state: FeedState, visible: boolean): void {
+  if (state.closed) {
+    return;
+  }
   if (state.visible === visible) {
     return;
   }
@@ -333,7 +339,11 @@ function fieldNames(mode: Mode): (keyof Omit<Tick, "token">)[] {
   return [...quote, "oi", "lastTradeTime", "exchangeTime", "depth"];
 }
 
-function close(state: FeedState, global: GlobalState): void {
+function close(
+  state: FeedState,
+  global: GlobalState,
+  removeOwner = true,
+): void {
   if (state.closed) {
     return;
   }
@@ -341,7 +351,9 @@ function close(state: FeedState, global: GlobalState): void {
   clearTimeout(state.timer);
   state.statusUnsubscribe?.();
   global.feeds.delete(state);
-  state.source.removeOwner(`page:${state.pageId}`);
+  if (removeOwner) {
+    state.source.removeOwner(`page:${state.pageId}`);
+  }
   if (global.feeds.size === 0) {
     global.unsubscribe();
     globals.delete(state.source);

@@ -270,6 +270,34 @@ describe("page ports", () => {
           aborted = true;
           resolve();
         });
+
+        it("removes a canceled request after it finishes late", async () => {
+          const { index } = await setup();
+          let calls = 0;
+          index.handleRequest("ping", async (_payload, { signal }) => {
+            calls += 1;
+            if (calls === 1) {
+              await new Promise<void>((resolve) =>
+                signal.addEventListener("abort", () => resolve(), {
+                  once: true,
+                }),
+              );
+            }
+            return { version: String(calls) };
+          });
+          const port = connect();
+          port.emit({ kind: "hello", protocol: 1, pageId: "p" });
+          port.emit({ kind: "request", id: "1", name: "ping", payload: null });
+          port.emit({ kind: "cancel", id: "1" });
+          await Promise.resolve();
+          port.emit({ kind: "request", id: "1", name: "ping", payload: null });
+          await vi.waitFor(() =>
+            expect(
+              port.messages.filter((message) => message.kind === "reply"),
+            ).toHaveLength(1),
+          );
+          expect(calls).toBe(2);
+        });
       });
       return { version: "cancelled" };
     });

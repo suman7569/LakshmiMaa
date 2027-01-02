@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import type { AppRequest, AppResponse } from "../shared/types";
+import { useCallback, useEffect, useState } from "react";
+import { client } from "../shared/client";
 import { KiteStatusPanel } from "../shared/ui/KiteStatusPanel";
 
 type WorkerStatus = "loading" | "ready" | "error";
@@ -9,34 +9,19 @@ const REQUEST_TIMEOUT_MS = 2_000;
 export function Popup() {
   const [status, setStatus] = useState<WorkerStatus>("loading");
   const [attempt, setAttempt] = useState(0);
-  const timeoutRef = useRef<number | undefined>(undefined);
   const manifest = chrome.runtime.getManifest();
 
   const requestWorker = useCallback(() => {
-    window.clearTimeout(timeoutRef.current);
-
-    const request: AppRequest = { type: "PING" };
-    timeoutRef.current = window.setTimeout(() => {
-      setStatus("error");
-    }, REQUEST_TIMEOUT_MS);
-
-    chrome.runtime
-      .sendMessage(request)
-      .then((response: unknown) => {
-        if (isPong(response)) {
-          window.clearTimeout(timeoutRef.current);
-          setStatus("ready");
-        }
-      })
+    void client
+      .request("ping", null, { timeoutMs: REQUEST_TIMEOUT_MS })
+      .then(() => setStatus("ready"))
       .catch(() => {
-        window.clearTimeout(timeoutRef.current);
         setStatus("error");
       });
   }, []);
 
   useEffect(() => {
     requestWorker();
-    return () => window.clearTimeout(timeoutRef.current);
   }, [attempt, requestWorker]);
 
   const retry = () => {
@@ -83,16 +68,5 @@ export function Popup() {
         </button>
       </nav>
     </main>
-  );
-}
-
-function isPong(response: unknown): response is AppResponse {
-  return (
-    typeof response === "object" &&
-    response !== null &&
-    "type" in response &&
-    response.type === "PONG" &&
-    "version" in response &&
-    typeof response.version === "string"
   );
 }

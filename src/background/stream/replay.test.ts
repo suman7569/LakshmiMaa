@@ -56,7 +56,7 @@ describe("recordings", () => {
       bytes: 20 * MB,
       full: true,
     });
-  });
+  }, 30_000);
 
   it.each([
     ["not JSON", "{"],

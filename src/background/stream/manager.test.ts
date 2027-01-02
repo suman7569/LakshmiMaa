@@ -610,6 +610,7 @@ describe("ticks", () => {
     manager.removeOwner("a");
     expect(manager.getLatest(STOCK)?.ltp).toBe(1);
     manager.removeOwner("b");
+    await wait(200);
     expect(manager.getLatest(STOCK)).toBeUndefined();
     ticks.mockClear();
     socket.message(ltpMessage(STOCK, 200));
@@ -621,6 +622,19 @@ describe("ticks", () => {
     expect(manager.getLatest(STOCK)?.ltp).toBe(3);
     manager.logoutStarted();
     expect(manager.getLatest(STOCK)).toBeUndefined();
+  });
+
+  it("keeps the latest tick when remove and add happen within 200 ms", async () => {
+    const socket = await liveSocket();
+    manager.setSubscriptions("b", one());
+    socket.message(ltpMessage(STOCK, 100));
+    manager.removeOwner("a");
+    manager.removeOwner("b");
+    manager.setSubscriptions("b", one());
+    await wait(199);
+    expect(manager.getLatest(STOCK)?.ltp).toBe(1);
+    await wait(1);
+    expect(manager.getLatest(STOCK)?.ltp).toBe(1);
   });
 
   it("survives broken callbacks and callbacks that leave", async () => {

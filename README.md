@@ -116,6 +116,51 @@ If Chrome stops the worker, pages must request their data again. A page that
 needs status must ask the worker for status again; the worker rebuilds status
 from local and session storage.
 
+## Page worker requests and live updates
+
+Pages communicate with the background worker through `src/shared/client/`.
+Importing the client or hooks does not connect, start a timer, or add a
+listener. The shared client connects only on the first request or subscription.
+
+To add a request:
+
+1. Add one definition to `requestDefinitions` in `src/shared/messages.ts`.
+   Define its Zod input schema, output type, and `safeToRepeat`.
+2. Register a handler in `background.ts` with `handleRequest(name, handler)`.
+   The handler receives the parsed input and `{ signal, pageId }`.
+3. Use `useRequest(name, payload)` in React, or `client.request(name, payload)`
+   outside React.
+
+Never add a request that returns the API secret or access token.
+`safeToRepeat` is true only when sending the request twice cannot have an
+unsafe side effect. A request that is not safe to repeat is sent once and
+rejects with `connectionLost` if the worker disappears before it replies.
+
+The page ID is one random UUID per page load. A worker restart drops the old
+port. Open requests repeat once when safe; subscriptions are sent again on a
+new port. A page with no open request or subscription does not reconnect by
+itself. A page with subscriptions reconnects after the worker restart.
+
+Use live prices with:
+
+```ts
+import { useTick, useTicks } from "./shared/client";
+
+const tick = useTick(256265, "quote");
+const ticks = useTicks([
+  { token: 256265, mode: "quote" },
+  { token: 408065, mode: "ltp" },
+]);
+```
+
+`useTick` returns the latest known tick for one token. `useTicks` returns a
+readonly map. `undefined` in `useTick` uses no subscription.
+
+Live updates skip prices. Order flow, alerts, candles, and other features that
+must read prices must read ticks in the background worker. Pages receive
+changed fields for display, but they are not the source of truth for
+price-dependent worker logic.
+
 ## Live prices
 
 The background worker holds one WebSocket to Kite. Pages never connect to Kite

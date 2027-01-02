@@ -287,6 +287,17 @@ describe("tick feed", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("ignores subscribe and visibility after close", () => {
+    const source = new FakeSource();
+    const messages: WorkerMessage[] = [];
+    const feed = createTickFeed(source, "p", sent(messages));
+    feed.close();
+    feed.subscribe([{ token: 1, mode: "ltp" }]);
+    feed.visibility(false);
+    expect(source.owners.has("page:p")).toBe(false);
+    expect(messages).toEqual([]);
+  });
+
   it("leaves no timers when nothing changes", () => {
     const source = new FakeSource();
     source.latest.set(1, tick(1, 10));
