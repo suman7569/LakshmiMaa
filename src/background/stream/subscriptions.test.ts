@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import { StreamError } from "./errors";
 import {
   clearSent,
-  currentSent,
   difference,
   getDesired,
   markSent,
@@ -42,7 +41,12 @@ describe("stream subscriptions", () => {
     });
     setSubscriptions("b", []);
     expect(getDesired().get(408065)).toBe("ltp");
-    expect(currentSent().get(408065)).toBe("ltp");
+    // 408065 was already sent as ltp, so nothing is sent for it.
+    expect(difference(getDesired())).toEqual({
+      unsubscribe: [],
+      subscribe: [408066],
+      mode: [{ mode: "quote", tokens: [408066] }],
+    });
   });
 
   it("3001 throws and exactly 3000 works", () => {
@@ -68,6 +72,14 @@ describe("stream subscriptions", () => {
     expect(() => setSubscriptions("a", [{ token: 3, mode: "ltp" }])).toThrow(
       StreamError,
     );
+    for (const token of [-255, 1.5, Number.NaN, 2 ** 32 + 1]) {
+      expect(() => setSubscriptions("a", [{ token, mode: "ltp" }])).toThrow(
+        StreamError,
+      );
+    }
+    expect(() =>
+      setSubscriptions("a", [{ token: 408065, mode: "toString" as "ltp" }]),
+    ).toThrow(StreamError);
     expect(() =>
       setSubscriptions("a", [{ token: 408065, mode: "unknown" as "ltp" }]),
     ).toThrow(StreamError);

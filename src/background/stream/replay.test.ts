@@ -1,98 +1,118 @@
 import "fake-indexeddb/auto";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import {
   deleteRecording,
   exportRecording,
   importRecording,
+  listRecordings,
+  playFrames,
   recordBinary,
   startRecording,
-  startReplay,
-  stopReplay,
+  stopPlaying,
   stopRecording,
+  type Frame,
 } from "./replay";
 
-beforeEach(() => {
-  vi.useRealTimers();
+const MB = 1024 * 1024;
+const text = (frames: unknown, name: unknown = "x") =>
+  JSON.stringify({ name, frames });
+
+beforeEach(async () => {
+  for (const name of await listRecordings()) {
+    await deleteRecording(name);
+  }
 });
 
-describe("stream replay", () => {
-  it("record export import replay gives identical frames and no WebSocket", async () => {
-    const WebSocketMock = vi.fn();
-    vi.stubGlobal("WebSocket", WebSocketMock);
+describe("recordings", () => {
+  it("records, lists, exports, imports and deletes", async () => {
     startRecording();
-    const bytes = Uint8Array.from([1, 2, 3, 4]).buffer;
-    recordBinary(bytes, 1000);
-    const result = await stopRecording("test");
-    expect(result.full).toBe(false);
-    const text = await exportRecording("test");
-    await deleteRecording("test");
-    await importRecording("test", text);
-    const frames: number[][] = [];
-    const replay = startReplay("test", { speed: 0 }, (data) => {
-      frames.push(Array.from(new Uint8Array(data)));
+    recordBinary(Uint8Array.from([0, 255, 128]).buffer, 1_000);
+    recordBinary(Uint8Array.from([7]).buffer, 1_000);
+    expect(await stopRecording("a")).toEqual({
+      frames: 2,
+      bytes: 4,
+      full: false,
     });
-    await vi.waitFor(() => expect(frames).toHaveLength(1));
-    stopReplay();
-    await replay;
-    expect(frames).toEqual([[1, 2, 3, 4]]);
-    expect(WebSocketMock).not.toHaveBeenCalled();
+    await importRecording("b", await exportRecording("a"));
+    expect(await listRecordings()).toEqual(["a", "b"]);
+    const copy = JSON.parse(await exportRecording("b")) as { frames: Frame[] };
+    expect(copy.frames).toEqual([
+      { at: 1_000, base64: "AP+A" },
+      { at: 1_000, base64: "Bw==" },
+    ]);
+    await deleteRecording("a");
+    await expect(exportRecording("a")).rejects.toThrow("not found");
+    await expect(stopRecording("c")).rejects.toThrow("No recording");
   });
 
-  it("unknown name and database failure reject, and another replay rejects", async () => {
-    await expect(
-      startReplay("missing", { speed: 1 }, () => undefined),
-    ).rejects.toThrow("Recording not found");
+  it("stops at 20 MB and says so", async () => {
     startRecording();
-    recordBinary(Uint8Array.from([1]).buffer, 1000);
-    await stopRecording("running");
-    const first = startReplay("running", { speed: 1 }, () => undefined);
-    await expect(
-      startReplay("running", { speed: 1 }, () => undefined),
-    ).rejects.toThrow("already running");
-    stopReplay();
-    await first;
+    for (let index = 0; index < 21; index += 1) {
+      recordBinary(new ArrayBuffer(MB), index + 1);
+    }
+    recordBinary(new ArrayBuffer(1), 99);
+    expect(await stopRecording("big")).toEqual({
+      frames: 20,
+      bytes: 20 * MB,
+      full: true,
+    });
   });
 
-  it("import rejects null frames, backwards time, invalid base64 and over 20 MB", async () => {
-    await expect(
-      importRecording("bad", JSON.stringify({ name: "bad", frames: [null] })),
-    ).rejects.toThrow("Invalid recording");
-    await expect(
-      importRecording(
-        "bad",
-        JSON.stringify({
-          name: "bad",
-          frames: [
-            { at: 2, base64: "AQ==" },
-            { at: 1, base64: "Ag==" },
-          ],
-        }),
-      ),
-    ).rejects.toThrow("Invalid recording");
-    await expect(
-      importRecording(
-        "bad",
-        JSON.stringify({
-          name: "bad",
-          frames: [{ at: 1, base64: "!!!" }],
-        }),
-      ),
-    ).rejects.toThrow("Invalid recording");
-    const big = "A".repeat(28 * 1024 * 1024);
-    await expect(
-      importRecording(
-        "bad",
-        JSON.stringify({
-          name: "bad",
-          frames: [{ at: 1, base64: big }],
-        }),
-      ),
-    ).rejects.toThrow("Invalid recording");
+  it.each([
+    ["not JSON", "{"],
+    ["null", "null"],
+    ["no frames", "{}"],
+    ["a null frame", text([null])],
+    ["a text time", text([{ at: "1", base64: "AQ==" }])],
+    ["time 0", text([{ at: 0, base64: "AQ==" }])],
+    ["a broken time", text([{ at: 1.5, base64: "AQ==" }])],
+    [
+      "time going back",
+      text([
+        { at: 2, base64: "AQ==" },
+        { at: 1, base64: "AQ==" },
+      ]),
+    ],
+    ["empty data", text([{ at: 1, base64: "" }])],
+    ["bad data", text([{ at: 1, base64: "@@@" }])],
+    ["data without padding", text([{ at: 1, base64: "AQ" }])],
+    ["over 20 MB", text([{ at: 1, base64: "A".repeat(28 * MB) }])],
+  ])("does not import %s", async (_name, value) => {
+    await expect(importRecording("bad", value)).rejects.toThrow("not a valid");
+    expect(await listRecordings()).toEqual([]);
+  });
+});
+
+describe("playFrames", () => {
+  const frames: Frame[] = Array.from({ length: 1_200 }, (_, index) => ({
+    at: index + 1,
+    base64: "AQ==",
+  }));
+
+  it("plays every frame in order at speed 0", async () => {
+    const times: number[] = [];
+    await playFrames(frames, 0, (data, at) => {
+      expect(data.byteLength).toBe(1);
+      times.push(at);
+    });
+    expect(times).toEqual(frames.map((frame) => frame.at));
   });
 
-  it("speed must be 0 or positive", async () => {
+  it("stops in the middle and plays nothing for an empty list", async () => {
+    let count = 0;
+    await playFrames(frames, 0, () => {
+      count += 1;
+      if (count === 3) {
+        stopPlaying();
+      }
+    });
+    expect(count).toBe(3);
+    await playFrames([], 1, () => expect.unreachable());
+  });
+
+  it("rejects on an error instead of hanging", async () => {
     await expect(
-      startReplay("missing", { speed: -1 }, () => undefined),
-    ).rejects.toThrow("Invalid replay speed");
+      playFrames([{ at: 1, base64: "@" }], 0, () => undefined),
+    ).rejects.toThrow();
   });
 });

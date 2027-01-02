@@ -118,39 +118,62 @@ from local and session storage.
 
 ## Live prices
 
-The background stream joins owners and modes. Each owner supplies a full
-token/mode list; an empty list removes that owner. A token listed twice by one
-owner uses its higher mode. Across owners, the highest mode wins:
-`ltp < quote < full`.
+The background worker holds one WebSocket to Kite. Pages never connect to Kite
+and never see the access token. The code is in `src/background/stream/`.
 
-Stream statuses are `idle`, `connecting`, `live`, `reconnecting`,
-`loginNeeded`, and `error`. `idle` means no subscriptions or no socket.
-`connecting` is an attempt that has not received a message. `live` means the
-first message of any kind arrived. `reconnecting` is a retry wait.
-`loginNeeded` means the session is missing/expired or Kite rejected the
-session. `error` is shown after five failed connections when the last profile
-check succeeded, while retries continue every 30 seconds.
+```ts
+import { getLatest, onTicks, setSubscriptions } from "./background/stream";
 
-Retries wait 1, 2, 4, 8, 16, then 30 seconds, multiplied by a random 0.9 to
-1.0. Failed connection waits count from attempt start; live-loss waits count
-from loss. The waits reset after 30 stable live seconds. Every two failed
-connections, `getProfile()` runs beside retries. Login failure stops retries
-until the session changes.
+setSubscriptions("dashboard-1", [{ token: 256265, mode: "quote" }]);
+const stop = onTicks((ticks) => console.log(ticks));
+```
 
-`getLatest(token)` returns the merged latest tick for a token. It keeps
-previous fields such as OI and depth when a later LTP packet does not contain
-them. `onTicks(callback)` receives each parsed tick batch as it arrives.
-`getLatest` is for a current snapshot; `onTicks` is for live batches.
+**Owners and modes.** Every subscription has an owner, such as one open page.
+`setSubscriptions` replaces the full list of that owner, and `removeOwner`
+removes it. If owners want different modes for one token, the highest wins:
+`ltp`, then `quote`, then `full`. Changes are sent in groups, 200 ms after the
+first one. More than 3,000 different tokens, or a token or mode that is not
+supported, throws a `StreamError` and changes nothing.
 
-Instrument tokens are file-specific. After a new instrument file is loaded,
-look up the token again by `EXCHANGE:SYMBOL`; do not store a token as a
-permanent ID.
+**Status values**
 
-Development recordings are created through `streamDebug.startRecording()`.
-Call `stopRecording(name)` to save, `listRecordings()` to list,
-`exportRecording(name)` for JSON text, and `importRecording(name, text)` to
-load one. `startReplay(name, { speed })` uses the same parser and callbacks;
-speed 1 keeps original gaps, speed 0 sends every frame without waiting.
+- `idle` — nothing is subscribed. The socket closes 60 seconds after the last
+  subscription ends.
+- `connecting` — the first connection is being made.
+- `live` — messages arrive. Having no ticks after market close is normal.
+- `reconnecting` — the connection was lost and is tried again.
+- `loginNeeded` — there is no valid login. Nothing is tried until the next one.
+- `error` — five connections in a row failed although the login works. It is
+  still tried again. Check if another tool uses the same API key.
+
+**Reconnecting.** A connection without any message for 10 seconds is replaced.
+The waits are 1, 2, 4, 8, 16 and then 30 seconds, up to 10% shorter at random.
+They start again at 1 after 30 stable seconds. After every two failed
+connections, `getProfile()` checks the login. All subscriptions are sent again
+after a reconnect.
+
+**Ticks.** `onTicks` passes on each tick as it arrived, so fields that Kite did
+not send are missing. `getLatest` returns the newest known value of every field,
+so an `ltp` update does not remove a known OI or depth. Times are in
+milliseconds.
+
+Tokens can point to another contract after expiry. Look them up again with
+`getById("EXCHANGE:SYMBOL")` after a new instrument file is loaded.
+
+**Record and replay.** This works in a development build only
+(`npx vite build --mode development`), in the console of the service worker:
+
+```js
+streamDebug.startRecording();
+await streamDebug.stopRecording("monday"); // { frames, bytes, full }
+await streamDebug.startReplay("monday", { speed: 1 }); // 0 = without waiting
+streamDebug.stopReplay();
+```
+
+`listRecordings`, `deleteRecording`, `exportRecording` and `importRecording`
+manage recordings. They contain market packets only: no orders, keys or tokens.
+A recording stops at 20 MB. During a replay the status is `idle` and nothing
+connects to Kite. Keep full recordings out of git; `recordings/` is ignored.
 
 ## Instrument lists and option chains
 

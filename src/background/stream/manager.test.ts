@@ -1,476 +1,871 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { KiteApiError } from "../kite/errors";
+import "fake-indexeddb/auto";
+import { readdirSync, readFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Mode, StreamStatus, Tick } from "../../shared/types/stream";
+import {
+  checkOneSocket,
+  fullMessage,
+  ltpMessage,
+  openSockets,
+  resetWorld,
+  wait,
+  world,
+} from "../../test/fakeKiteSocket";
 
-const authMocks = vi.hoisted(() => ({ getApiSession: vi.fn() }));
-vi.mock("../auth", () => authMocks);
-const profileMocks = vi.hoisted(() => ({ getProfile: vi.fn() }));
-vi.mock("../kite/client", () => profileMocks);
+const auth = vi.hoisted(() => ({ getApiSession: vi.fn() }));
+vi.mock("../auth", () => auth);
+const client = vi.hoisted(() => ({ getProfile: vi.fn() }));
+vi.mock("../kite/client", () => client);
 
-class FakeSocket {
-  static OPEN = 1;
-  static instances: FakeSocket[] = [];
-  static openConnecting = 0;
-  readyState = 0;
-  binaryType = "";
-  onopen: (() => void) | null = null;
-  onmessage: ((event: MessageEvent) => void) | null = null;
-  onclose: (() => void) | null = null;
-  onerror: (() => void) | null = null;
-  sent: string[] = [];
-  constructor(public url: string) {
-    if (FakeSocket.openConnecting > 0) {
-      throw new Error("Two sockets open or connecting.");
-    }
-    FakeSocket.openConnecting += 1;
-    FakeSocket.instances.push(this);
-  }
-  open(): void {
-    this.readyState = 1;
-    this.onopen?.();
-  }
-  message(data: unknown): void {
-    this.onmessage?.({ data } as MessageEvent);
-  }
-  close(): void {
-    this.readyState = 3;
-    FakeSocket.openConnecting = Math.max(0, FakeSocket.openConnecting - 1);
-  }
-  fail(): void {
-    this.readyState = 3;
-    this.onclose?.();
-  }
-  send(value: string): void {
-    this.sent.push(value);
-  }
-}
+const STOCK = 738561;
+const OTHER = 408065;
+const getPlatformInfo = vi.fn();
+let manager: typeof import("./manager");
+let KiteApiError: typeof import("../kite/errors").KiteApiError;
+let statuses: StreamStatus[];
 
-beforeEach(() => {
-  vi.useFakeTimers();
-  vi.resetModules();
-  FakeSocket.instances = [];
-  FakeSocket.openConnecting = 0;
-  authMocks.getApiSession.mockReset();
-  authMocks.getApiSession.mockResolvedValue({
-    apiKey: "key",
-    accessToken: "token",
+const login = (accessToken = "SECRETTOKEN") =>
+  auth.getApiSession.mockResolvedValue({
+    apiKey: "SECRETKEY",
+    accessToken,
     createdAt: 1,
   });
-  profileMocks.getProfile.mockReset();
-  profileMocks.getProfile.mockResolvedValue({});
-  vi.stubGlobal("WebSocket", FakeSocket);
-  vi.stubGlobal("chrome", {
-    runtime: {
-      getPlatformInfo: vi.fn(async () => undefined),
-    },
+const one = (token = STOCK, mode: Mode = "ltp") => [{ token, mode }];
+const last = () => world.sockets.at(-1)!;
+const status = () => statuses.at(-1);
+
+/** Subscribes and returns an open, live socket driven by the test. */
+async function liveSocket(mode: Mode = "ltp") {
+  world.automatic = false;
+  manager.setSubscriptions("a", one(STOCK, mode));
+  await wait(200);
+  last().open();
+  last().message(new ArrayBuffer(1));
+  expect(status()).toBe("live");
+  return last();
+}
+
+beforeEach(async () => {
+  vi.useFakeTimers({ now: Date.UTC(2027, 0, 4, 5) });
+  vi.resetModules();
+  resetWorld();
+  auth.getApiSession.mockReset();
+  client.getProfile.mockReset().mockResolvedValue({});
+  getPlatformInfo.mockReset().mockResolvedValue({});
+  vi.stubGlobal("chrome", { runtime: { getPlatformInfo } });
+  login();
+  ({ KiteApiError } = await import("../kite/errors"));
+  manager = await import("./manager");
+  statuses = [];
+  manager.onStatus((value) => statuses.push(value));
+});
+
+afterEach(() => {
+  checkOneSocket();
+  vi.restoreAllMocks();
+});
+
+describe("subscriptions", () => {
+  it("opens no socket and no timer on import or without subscriptions", async () => {
+    await import("./index");
+    manager.setSubscriptions("a", []);
+    await wait(60_000);
+    expect(world.sockets).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(statuses).toEqual(["idle"]);
+  });
+
+  it("joins owners in one socket and sends exact messages", async () => {
+    await liveSocket("ltp");
+    expect(last().sent).toEqual([
+      { a: "subscribe", v: [STOCK] },
+      { a: "mode", v: ["ltp", [STOCK]] },
+    ]);
+    last().sent.length = 0;
+
+    manager.setSubscriptions("b", one(STOCK, "full"));
+    await wait(200);
+    expect(last().sent).toEqual([{ a: "mode", v: ["full", [STOCK]] }]);
+    last().sent.length = 0;
+
+    manager.removeOwner("b");
+    await wait(200);
+    expect(last().sent).toEqual([{ a: "mode", v: ["ltp", [STOCK]] }]);
+    last().sent.length = 0;
+
+    manager.setSubscriptions("a", one(OTHER, "quote"));
+    await wait(200);
+    expect(last().sent).toEqual([
+      { a: "unsubscribe", v: [STOCK] },
+      { a: "subscribe", v: [OTHER] },
+      { a: "mode", v: ["quote", [OTHER]] },
+    ]);
+    last().sent.length = 0;
+
+    manager.setSubscriptions("a", one(OTHER, "quote"));
+    await wait(1_000);
+    expect(last().sent).toEqual([]);
+    expect(world.sockets).toHaveLength(1);
+  });
+
+  it("opens one socket for several owners at the same moment", async () => {
+    for (const owner of ["a", "b", "c", "d"]) {
+      manager.setSubscriptions(owner, one());
+    }
+    await wait(5_000);
+    expect(world.sockets).toHaveLength(1);
+  });
+
+  it("groups changes for 200 ms from the first one", async () => {
+    const socket = await liveSocket();
+    socket.sent.length = 0;
+    for (let index = 1; index <= 10; index += 1) {
+      manager.setSubscriptions("b", one(256 * index + 1));
+      await wait(150);
+    }
+    // Ten changes in 1.5 seconds are sent in a few groups, not never.
+    const messages = socket.sent as { a: string }[];
+    const subscribed = messages.filter((message) => message.a === "subscribe");
+    expect(subscribed.length).toBeGreaterThanOrEqual(4);
+    expect(subscribed.length).toBeLessThan(10);
+  });
+
+  it("connects while subscriptions change all the time", async () => {
+    for (let index = 1; index <= 10; index += 1) {
+      manager.setSubscriptions("a", one(256 * index + 1));
+      await wait(150);
+    }
+    expect(status()).toBe("live");
+  });
+
+  it("refuses 3001 tokens and keeps the running ones", async () => {
+    const socket = await liveSocket();
+    const ticks: Tick[] = [];
+    manager.onTicks((list) => ticks.push(...list));
+    socket.sent.length = 0;
+    const items = Array.from({ length: 3_000 }, (_, index) => ({
+      token: 256 * (index + 10_000) + 2,
+      mode: "ltp" as const,
+    }));
+    expect(() => manager.setSubscriptions("b", items)).toThrow(
+      expect.objectContaining({ code: "tooManyInstruments" }),
+    );
+    await wait(1_000);
+    expect(socket.sent).toEqual([]);
+    socket.message(ltpMessage(STOCK, 100));
+    expect(ticks).toHaveLength(1);
+    manager.setSubscriptions("b", items.slice(1));
+    await wait(200);
+    expect(socket.sent).toHaveLength(2);
   });
 });
 
-describe("stream manager", () => {
-  it("several owners open one socket and send exact subscribe/mode", async () => {
-    const manager = await import("./manager");
-    manager.setSubscriptions("a", [{ token: 408065, mode: "ltp" }]);
-    manager.setSubscriptions("b", [{ token: 408065, mode: "full" }]);
-    await vi.advanceTimersByTimeAsync(200);
-    await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
-    const socket = FakeSocket.instances[0]!;
-    socket.open();
-    expect(socket.sent).toEqual([
-      JSON.stringify({ a: "subscribe", v: [408065] }),
-      JSON.stringify({ a: "mode", v: ["full", [408065]] }),
-    ]);
-  });
-
-  it("no subscriptions opens none and idle close after 60 seconds", async () => {
-    const manager = await import("./manager");
-    manager.setSubscriptions("a", [{ token: 408065, mode: "ltp" }]);
-    await vi.advanceTimersByTimeAsync(200);
-    await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
-    const socket = FakeSocket.instances[0]!;
-    socket.open();
+describe("idle", () => {
+  it("unsubscribes at once and closes after 60 seconds", async () => {
+    manager.setSubscriptions("a", one());
+    await wait(3_000);
+    last().sent.length = 0;
     manager.removeOwner("a");
-    await vi.advanceTimersByTimeAsync(200);
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(socket.readyState).toBe(3);
+    await wait(200);
+    expect(last().sent).toEqual([{ a: "unsubscribe", v: [STOCK] }]);
+    await wait(59_900);
+    expect(openSockets()).toHaveLength(1);
+    await wait(100);
+    expect(openSockets()).toHaveLength(0);
+    expect(status()).toBe("idle");
+    expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("text message is life and callbacks receive parsed binary ticks", async () => {
-    const manager = await import("./manager");
-    const callback = vi.fn();
-    manager.onTicks(callback);
-    manager.setSubscriptions("a", [{ token: 738561, mode: "ltp" }]);
-    await vi.advanceTimersByTimeAsync(200);
-    await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
-    const socket = FakeSocket.instances[0]!;
-    socket.open();
-    socket.message("text");
-    expect(manager.getStreamStats().textMessages).toBe(1);
-    const buffer = new ArrayBuffer(12);
-    const view = new DataView(buffer);
-    view.setUint16(0, 1, false);
-    view.setUint16(2, 8, false);
-    view.setUint32(4, 738561, false);
-    view.setInt32(8, 12345, false);
-    socket.message(buffer);
-    expect(callback).toHaveBeenCalledWith([
-      { token: 738561, ltp: 123.45, receivedAt: expect.any(Number) },
-    ]);
-  });
-
-  it("idle timer is single and old timer cannot close a reused socket", async () => {
-    const manager = await import("./manager");
-    manager.setSubscriptions("a", [{ token: 408065, mode: "ltp" }]);
-    await vi.advanceTimersByTimeAsync(200);
-    await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
-    const socket = FakeSocket.instances[0]!;
-    socket.open();
+  it("keeps the socket for a new subscription at 59 seconds", async () => {
+    manager.setSubscriptions("a", one());
+    await wait(3_000);
     manager.removeOwner("a");
-    await vi.advanceTimersByTimeAsync(200);
-    await vi.advanceTimersByTimeAsync(30);
-    manager.setSubscriptions("b", [{ token: 408065, mode: "ltp" }]);
-    await vi.advanceTimersByTimeAsync(200);
-    await vi.advanceTimersByTimeAsync(31_000);
-    expect(socket.readyState).toBe(1);
+    await wait(59_000);
+    last().sent.length = 0;
+    manager.setSubscriptions("b", one(OTHER));
+    await wait(120_000);
+    expect(world.sockets).toHaveLength(1);
+    expect(status()).toBe("live");
+    expect(last().sent[0]).toEqual({ a: "subscribe", v: [OTHER] });
   });
 
-  it("grouping sends after first change and changes every 150 ms still connect", async () => {
-    const manager = await import("./manager");
-    manager.setSubscriptions("a", [{ token: 408065, mode: "ltp" }]);
-    await vi.advanceTimersByTimeAsync(150);
-    manager.setSubscriptions("a", [{ token: 408065, mode: "quote" }]);
-    await vi.advanceTimersByTimeAsync(150);
-    manager.setSubscriptions("a", [{ token: 408065, mode: "full" }]);
-    await vi.advanceTimersByTimeAsync(50);
-    await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
-    const socket = FakeSocket.instances[0]!;
-    socket.open();
-    expect(socket.sent).toContain(
-      JSON.stringify({ a: "mode", v: ["full", [408065]] }),
+  it("is not closed by a timer left from an earlier removal", async () => {
+    manager.setSubscriptions("a", one());
+    await wait(3_000);
+    manager.removeOwner("a");
+    await wait(1_000);
+    manager.removeOwner("unknown");
+    await wait(10_000);
+    manager.setSubscriptions("b", one(OTHER));
+    await wait(120_000);
+    expect(openSockets()).toHaveLength(1);
+    expect(status()).toBe("live");
+  });
+
+  it("stops retrying at once when nobody is left", async () => {
+    world.network = "down";
+    manager.setSubscriptions("a", one());
+    await wait(10_000);
+    manager.removeOwner("a");
+    await wait(200);
+    expect(status()).toBe("idle");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("reconnect", () => {
+  it("stays live on heartbeats alone for 5 minutes", async () => {
+    manager.setSubscriptions("a", one());
+    await wait(300_000);
+    expect(world.sockets).toHaveLength(1);
+    expect(statuses).toEqual(["idle", "connecting", "live"]);
+    expect(manager.getStreamStats().reconnects).toBe(0);
+  });
+
+  it("is live only after the first message, and text counts too", async () => {
+    world.automatic = false;
+    manager.setSubscriptions("a", one());
+    await wait(200);
+    last().open();
+    expect(status()).toBe("connecting");
+    last().message('{"type":"message","data":"hello"}');
+    expect(status()).toBe("live");
+  });
+
+  it("reconnects after 10 silent seconds", async () => {
+    const socket = await liveSocket();
+    await wait(9_999);
+    expect(status()).toBe("live");
+    await wait(1);
+    expect(status()).toBe("reconnecting");
+    expect(socket.readyState).toBe(2);
+    await wait(1_000);
+    expect(world.sockets).toHaveLength(2);
+  });
+
+  it("gives up an attempt that never opens", async () => {
+    world.network = "hang";
+    manager.setSubscriptions("a", one());
+    await wait(10_250);
+    expect(world.sockets).toHaveLength(2);
+  });
+
+  it("waits 1, 2, 4, 8, 16, 30, 30 seconds from the start of an attempt", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(1);
+    world.network = "down";
+    manager.setSubscriptions("a", one());
+    await wait(125_000);
+    const starts = world.sockets.map((socket) => socket.createdAt);
+    const gaps = starts.slice(1).map((time, index) => time - starts[index]!);
+    expect(gaps.slice(0, 7)).toEqual(
+      [1, 2, 4, 8, 16, 30, 30].map((s) => s * 1_000),
     );
   });
 
-  it("status callback throws but other callbacks and connection continue", async () => {
-    const manager = await import("./manager");
-    const first = vi.fn(() => {
-      throw new Error("callback");
-    });
-    const second = vi.fn();
-    manager.onStatus(first);
-    manager.onStatus(second);
-    manager.setSubscriptions("a", [{ token: 408065, mode: "ltp" }]);
-    await vi.advanceTimersByTimeAsync(200);
-    await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
-    expect(second).toHaveBeenCalled();
+  it("never waits longer than 30 seconds", async () => {
+    world.network = "down";
+    manager.setSubscriptions("a", one());
+    await wait(600_000);
+    const starts = world.sockets.map((socket) => socket.createdAt);
+    for (const [index, time] of starts.slice(7).entries()) {
+      const gap = time - starts[index + 6]!;
+      expect(gap).toBeGreaterThanOrEqual(27_000);
+      expect(gap).toBeLessThanOrEqual(30_000);
+    }
   });
 
-  it("unknown getApiSession failure retries and new WebSocket throw retries", async () => {
-    const manager = await import("./manager");
-    authMocks.getApiSession.mockRejectedValueOnce(new Error("open"));
-    manager.setSubscriptions("a", [{ token: 408065, mode: "ltp" }]);
-    await vi.advanceTimersByTimeAsync(200);
-    await vi.advanceTimersByTimeAsync(1_000);
-    await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
-    const Original = FakeSocket;
+  it("resets the wait only after 30 stable seconds", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(1);
+    await liveSocket();
+    const lose = async () => {
+      const before = Date.now();
+      last().drop();
+      const count = world.sockets.length;
+      while (world.sockets.length === count) {
+        await wait(100);
+      }
+      last().open();
+      last().message(new ArrayBuffer(1));
+      return Date.now() - before;
+    };
+    expect(await lose()).toBe(1_000);
+    expect(await lose()).toBe(2_000);
+    for (let second = 0; second < 29; second += 1) {
+      await wait(1_000);
+      last().message(new ArrayBuffer(1));
+    }
+    expect(await lose()).toBe(4_000);
+    for (let second = 0; second < 30; second += 1) {
+      await wait(1_000);
+      last().message(new ArrayBuffer(1));
+    }
+    expect(await lose()).toBe(1_000);
+  });
+
+  it.each(
+    (["down", "hang"] as const).flatMap((network) =>
+      [60, 65, 72, 80, 90].map((seconds) => [network, seconds] as const),
+    ),
+  )(
+    "is live within 35 seconds after internet loss (%s, %i s)",
+    async (network, seconds) => {
+      client.getProfile.mockRejectedValue(
+        new KiteApiError("network", "profile", true),
+      );
+      manager.setSubscriptions("a", one());
+      await wait(40_000);
+      world.network = network;
+      await wait(seconds * 1_000);
+      expect(status()).toBe("reconnecting");
+      world.network = "up";
+      await wait(35_000);
+      expect(status()).toBe("live");
+      expect(statuses).not.toContain("error");
+    },
+  );
+
+  it("sends everything again, with changes made while offline", async () => {
+    manager.setSubscriptions("a", one(STOCK, "full"));
+    await wait(3_000);
+    world.network = "down";
+    await wait(20_000);
+    manager.setSubscriptions("b", one(OTHER, "ltp"));
+    world.network = "up";
+    await wait(35_000);
+    expect(last().sent).toEqual([
+      { a: "subscribe", v: [STOCK, OTHER] },
+      { a: "mode", v: ["full", [STOCK]] },
+      { a: "mode", v: ["ltp", [OTHER]] },
+    ]);
+  });
+
+  it("ignores late events of an old socket", async () => {
+    const old = await liveSocket();
+    const { onopen, onmessage, onclose } = old;
+    const ticks = vi.fn();
+    manager.onTicks(ticks);
+    await wait(10_000);
+    await wait(1_000);
+    last().open();
+    last().message(new ArrayBuffer(1));
+    const before = [...statuses];
+    onopen?.();
+    onmessage?.({ data: ltpMessage(STOCK, 100) });
+    onclose?.();
+    await wait(5_000);
+    expect(statuses).toEqual(before);
+    expect(ticks).not.toHaveBeenCalled();
+    expect(world.sockets).toHaveLength(2);
+  });
+
+  it("retries when the session cannot be read or the socket throws", async () => {
+    auth.getApiSession.mockRejectedValueOnce(new Error("storage"));
+    manager.setSubscriptions("a", one());
+    await wait(5_000);
+    expect(status()).toBe("live");
+
+    const Working = globalThis.WebSocket;
     vi.stubGlobal(
       "WebSocket",
-      class extends Original {
-        constructor(url: string) {
-          super(url);
-          throw new Error("constructor");
+      class {
+        static OPEN = 1;
+        constructor() {
+          throw new Error("blocked");
         }
       },
     );
-    manager.sessionChanged();
-    await vi.advanceTimersByTimeAsync(1_000);
-    expect(manager.getStreamStats().reconnects).toBeGreaterThan(0);
+    last().drop();
+    await wait(5_000);
+    expect(status()).toBe("reconnecting");
+    vi.stubGlobal("WebSocket", Working);
+    await wait(31_000);
+    expect(status()).toBe("live");
   });
 
-  it("loginNeeded blocks setSubscriptions and removeOwner", async () => {
-    const manager = await import("./manager");
-    authMocks.getApiSession.mockRejectedValueOnce(
-      new KiteApiError("tokenExpired", "stream", false),
-    );
-    manager.setSubscriptions("a", [{ token: 408065, mode: "ltp" }]);
-    await vi.advanceTimersByTimeAsync(200);
-    await vi.advanceTimersByTimeAsync(1_000);
-    manager.setSubscriptions("b", [{ token: 408066, mode: "ltp" }]);
-    manager.removeOwner("a");
-    await vi.advanceTimersByTimeAsync(5_000);
-    expect(FakeSocket.instances).toHaveLength(0);
+  it("retries when reading the session never ends", async () => {
+    auth.getApiSession.mockReturnValueOnce(new Promise(() => undefined));
+    manager.setSubscriptions("a", one());
+    await wait(15_000);
+    expect(status()).toBe("live");
+  });
+});
+
+describe("status error", () => {
+  it("shows error once when sockets fail but the login is fine", async () => {
+    world.network = "down";
+    manager.setSubscriptions("a", one());
+    await wait(300_000);
+    expect(statuses).toEqual(["idle", "connecting", "reconnecting", "error"]);
+    expect(world.sockets.length).toBeGreaterThan(10);
+    world.network = "up";
+    await wait(35_000);
+    expect(status()).toBe("live");
   });
 
-  it("late old socket open message close change nothing", async () => {
-    const manager = await import("./manager");
-    manager.setSubscriptions("a", [{ token: 408065, mode: "ltp" }]);
-    await vi.advanceTimersByTimeAsync(200);
-    await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
-    const old = FakeSocket.instances[0]!;
-    manager.sessionChanged();
-    await vi.advanceTimersByTimeAsync(200);
-    await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(2));
-    const fresh = FakeSocket.instances[1]!;
-    old.open();
-    old.message("late");
-    old.close();
-    expect(fresh.readyState).toBe(0);
-    expect(manager.getStreamStats().textMessages).toBe(0);
-  });
-
-  it("one callback throws and unsubscribe inside callback does not stop others", async () => {
-    const manager = await import("./manager");
-    const other = vi.fn();
-    manager.onTicks(() => {
-      throw new Error("callback");
-    });
-    manager.onTicks((ticks) => {
-      manager.removeOwner("a");
-      other(ticks);
-    });
-    manager.setSubscriptions("a", [{ token: 738561, mode: "ltp" }]);
-    await vi.advanceTimersByTimeAsync(200);
-    await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
-    const socket = FakeSocket.instances[0]!;
-    socket.open();
-    const buffer = new ArrayBuffer(12);
-    const view = new DataView(buffer);
-    view.setUint16(0, 1, false);
-    view.setUint16(2, 8, false);
-    view.setUint32(4, 738561, false);
-    view.setInt32(8, 12345, false);
-    socket.message(buffer);
-    expect(other).toHaveBeenCalled();
-  });
-
-  it("heartbeats alone keep live for 5 minutes with no reconnect", async () => {
-    const manager = await import("./manager");
-    manager.setSubscriptions("a", [{ token: 408065, mode: "ltp" }]);
-    await vi.advanceTimersByTimeAsync(200);
-    await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
-    const socket = FakeSocket.instances[0]!;
-    socket.open();
-    for (let index = 0; index < 30; index += 1) {
-      await vi.advanceTimersByTimeAsync(9_999);
-      socket.message("heartbeat");
-      await vi.advanceTimersByTimeAsync(1);
+  it("does not count drops of a live connection", async () => {
+    await liveSocket();
+    for (let index = 0; index < 8; index += 1) {
+      last().drop();
+      await wait(30_000);
+      // The attempt may have timed out, so use the newest one.
+      last().open();
+      last().message(new ArrayBuffer(1));
     }
-    await vi.advanceTimersByTimeAsync(300_000);
-    expect(manager.getStreamStats().reconnects).toBe(0);
-    expect(manager.getStreamStats().textMessages).toBe(1);
+    expect(statuses).not.toContain("error");
   });
 
-  it("no message 10 seconds reconnects and never-open attempt reconnects", async () => {
-    const manager = await import("./manager");
-    manager.setSubscriptions("a", [{ token: 408065, mode: "ltp" }]);
-    await vi.advanceTimersByTimeAsync(200);
-    await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
-    const socket = FakeSocket.instances[0]!;
-    socket.open();
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect(FakeSocket.instances).toHaveLength(1);
-    await vi.advanceTimersByTimeAsync(1_000);
-    expect(FakeSocket.instances).toHaveLength(2);
-    await vi.advanceTimersByTimeAsync(11_000);
-    expect(FakeSocket.instances).toHaveLength(3);
-  });
-
-  it("wait times 1 2 4 8 16 30 30 from failed attempt start", async () => {
-    const manager = await import("./manager");
-    vi.spyOn(Math, "random").mockReturnValue(0);
-    manager.setSubscriptions("a", [{ token: 408065, mode: "ltp" }]);
-    await vi.advanceTimersByTimeAsync(200);
-    await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
-    const waits = [900, 1_800, 3_600, 7_200, 14_400, 27_000, 27_000];
-    for (let index = 0; index < waits.length; index += 1) {
-      const socket = FakeSocket.instances.at(-1)!;
-      socket.fail();
-      await vi.advanceTimersByTimeAsync(waits[index]! - 1);
-      expect(FakeSocket.instances).toHaveLength(index + 1);
-      await vi.advanceTimersByTimeAsync(1);
-      expect(FakeSocket.instances).toHaveLength(index + 2);
-    }
-  });
-
-  it("3001 live throws and ticks continue", async () => {
-    const manager = await import("./manager");
-    manager.setSubscriptions("a", [{ token: 408065, mode: "ltp" }]);
-    await vi.advanceTimersByTimeAsync(200);
-    await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
-    const socket = FakeSocket.instances[0]!;
-    socket.open();
-    const items = Array.from({ length: 3001 }, (_, index) => ({
-      token: 1_000_192 + index * 256 + 1,
-      mode: "ltp" as const,
-    }));
-    expect(() => manager.setSubscriptions("b", items)).toThrow();
-    expect(socket.sent).toHaveLength(2);
-    socket.message("text");
-    expect(manager.getStreamStats().textMessages).toBe(1);
-  });
-
-  it("getLatest keeps OI depth after ltp and deletes after last owner", async () => {
-    const manager = await import("./manager");
-    manager.setSubscriptions("a", [{ token: 738561, mode: "full" }]);
-    await vi.advanceTimersByTimeAsync(200);
-    await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
-    const socket = FakeSocket.instances[0]!;
-    socket.open();
-    const full = new ArrayBuffer(184);
-    const view = new DataView(full);
-    view.setUint32(0, 738561, false);
-    view.setInt32(4, 100, false);
-    view.setUint32(48, 99, false);
-    view.setUint32(64, 1, false);
-    view.setInt32(68, 100, false);
-    view.setUint16(72, 2, false);
-    const message = new ArrayBuffer(188);
-    const messageView = new DataView(message);
-    messageView.setUint16(0, 1, false);
-    messageView.setUint16(2, 184, false);
-    new Uint8Array(message, 4, 184).set(new Uint8Array(full));
-    socket.message(message);
-    const ltp = new ArrayBuffer(12);
-    const ltpView = new DataView(ltp);
-    ltpView.setUint16(0, 1, false);
-    ltpView.setUint16(2, 8, false);
-    ltpView.setUint32(4, 738561, false);
-    ltpView.setInt32(8, 200, false);
-    socket.message(ltp);
-    const latest = manager.getLatest(738561);
-    expect(latest).toMatchObject({ oi: 99, ltp: 2 });
-    expect(latest?.depth?.buy[0]).toEqual({
-      quantity: 1,
-      price: 1,
-      orders: 2,
-    });
-    manager.removeOwner("a");
-    await vi.advanceTimersByTimeAsync(200);
-    expect(manager.getLatest(738561)).toBeUndefined();
-  });
-
-  it("source scan only connection contains URL and no stream console", async () => {
-    const { readFileSync, readdirSync } = await import("node:fs");
-    const files = readdirSync("src/background/stream")
-      .filter((file) => file.endsWith(".ts") && !file.endsWith(".test.ts"))
-      .map((file) => `src/background/stream/${file}`);
-    const urlFiles = files.filter((file) =>
-      readFileSync(file, "utf8").includes("ws.kite.trade"),
-    );
-    expect(urlFiles).toEqual(["src/background/stream/connection.ts"]);
-    for (const file of files) {
-      expect(readFileSync(file, "utf8")).not.toMatch(/console\./u);
-    }
-  });
-
-  it("status error only after five failed connections and a successful profile check", async () => {
-    const manager = await import("./manager");
-    profileMocks.getProfile.mockResolvedValue({});
-    manager.setSubscriptions("a", [{ token: 408065, mode: "ltp" }]);
-    await vi.advanceTimersByTimeAsync(200);
-    await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
-    for (let index = 0; index < 5; index += 1) {
-      FakeSocket.instances.at(-1)?.fail();
-      await vi.advanceTimersByTimeAsync(30_000);
-      await vi.waitFor(() =>
-        expect(FakeSocket.instances.length).toBeGreaterThan(index + 1),
-      );
-    }
-    expect(manager.getStreamStats().reconnects).toBeGreaterThan(0);
-  });
-
-  it("slow getProfile does not delay retry and late result after live is ignored", async () => {
-    const manager = await import("./manager");
-    let resolveProfile: (() => void) | undefined;
-    profileMocks.getProfile.mockImplementation(
+  it("shows only reconnecting when the login check is slow to fail", async () => {
+    world.network = "down";
+    manager.setSubscriptions("a", one());
+    await wait(8_000);
+    world.network = "up";
+    await wait(60_000);
+    expect(status()).toBe("live");
+    client.getProfile.mockImplementation(
       () =>
-        new Promise<void>((resolve) => {
-          resolveProfile = resolve;
+        new Promise((_resolve, reject) => {
+          setTimeout(
+            () => reject(new KiteApiError("timeout", "profile", true)),
+            48_000,
+          );
         }),
     );
-    manager.setSubscriptions("a", [{ token: 408065, mode: "ltp" }]);
-    await vi.advanceTimersByTimeAsync(200);
-    await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
-    FakeSocket.instances[0]?.fail();
-    await vi.advanceTimersByTimeAsync(1_000);
-    await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(2));
-    FakeSocket.instances[1]?.fail();
-    await vi.advanceTimersByTimeAsync(2_000);
-    await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(3));
-    FakeSocket.instances[2]?.open();
-    resolveProfile?.();
-    await Promise.resolve();
-    expect(manager.getStreamStats().reconnects).toBe(1);
+    statuses.length = 0;
+    world.network = "down";
+    await wait(200_000);
+    expect(statuses).toEqual(["reconnecting"]);
   });
+});
 
-  it("expired token loginNeeded no sockets for 5 minutes and new login connects", async () => {
-    const manager = await import("./manager");
-    authMocks.getApiSession.mockRejectedValueOnce(
-      new KiteApiError("tokenExpired", "stream", false),
-    );
-    manager.setSubscriptions("a", [{ token: 408065, mode: "ltp" }]);
-    await vi.advanceTimersByTimeAsync(200);
-    await vi.advanceTimersByTimeAsync(300_000);
-    expect(FakeSocket.instances).toHaveLength(0);
-    authMocks.getApiSession.mockResolvedValue({
-      apiKey: "newkey",
-      accessToken: "newtoken",
-      createdAt: 2,
-    });
-    manager.sessionChanged();
-    await vi.advanceTimersByTimeAsync(200);
-    await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
-    expect(FakeSocket.instances[0]?.url).toContain("newtoken");
-  });
+describe("login", () => {
+  it.each(["none", "expired"])(
+    "asks for login and waits (%s)",
+    async (kind) => {
+      if (kind === "none") {
+        auth.getApiSession.mockResolvedValue(null);
+      } else {
+        auth.getApiSession.mockRejectedValue(
+          new KiteApiError("tokenExpired", "stream", false),
+        );
+      }
+      manager.setSubscriptions("a", one());
+      await wait(300_000);
+      expect(status()).toBe("loginNeeded");
+      expect(world.sockets).toHaveLength(0);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
 
-  it("logout during wait, getApiSession, open attempt and live", async () => {
-    const manager = await import("./manager");
-    manager.setSubscriptions("a", [{ token: 408065, mode: "ltp" }]);
-    await vi.advanceTimersByTimeAsync(200);
-    await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
-    const socket = FakeSocket.instances[0]!;
-    socket.open();
-    manager.logoutStarted();
-    expect(socket.readyState).toBe(3);
-    manager.sessionChanged();
-    manager.setSubscriptions("a", [{ token: 408065, mode: "ltp" }]);
-    await vi.advanceTimersByTimeAsync(200);
-    await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(2));
-    manager.logoutStarted();
-    expect(FakeSocket.instances).toHaveLength(2);
-  });
-
-  it("key change closes at once and new session connects", async () => {
-    const manager = await import("./manager");
-    manager.setSubscriptions("a", [{ token: 408065, mode: "ltp" }]);
-    await vi.advanceTimersByTimeAsync(200);
-    await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
-    const socket = FakeSocket.instances[0]!;
-    socket.open();
-    manager.sessionChanged();
-    expect(socket.readyState).toBe(3);
-    await vi.advanceTimersByTimeAsync(200);
-    await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(2));
-  });
-
-  it("internet off 60 65 72 80 90 seconds returns within 35", async () => {
-    const manager = await import("./manager");
-    manager.setSubscriptions("a", [{ token: 408065, mode: "ltp" }]);
-    await vi.advanceTimersByTimeAsync(200);
-    await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
-    const socket = FakeSocket.instances[0]!;
-    socket.open();
-    for (const offline of [60_000, 65_000, 72_000, 80_000, 90_000]) {
-      const current = FakeSocket.instances.at(-1)!;
-      current.fail();
-      await vi.advanceTimersByTimeAsync(offline);
-      await vi.advanceTimersByTimeAsync(35_000);
-      expect(FakeSocket.instances.length).toBeGreaterThan(1);
-    }
-  });
-
-  it("import index creates no socket and no timer", async () => {
-    vi.resetModules();
-    const index = await import("./index");
-    expect(index).toBeDefined();
-    expect(FakeSocket.instances).toHaveLength(0);
+  it("keeps loginNeeded when subscriptions change", async () => {
+    auth.getApiSession.mockResolvedValue(null);
+    manager.setSubscriptions("a", one());
+    await wait(1_000);
+    statuses.length = 0;
+    manager.setSubscriptions("b", one(OTHER));
+    await wait(60_000);
+    expect(statuses).toEqual([]);
+    manager.removeOwner("a");
+    manager.removeOwner("b");
+    manager.setSubscriptions("c", one());
+    await wait(60_000);
+    expect(statuses).toEqual(["idle", "loginNeeded"]);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("stops when Kite says the token expired, then uses the new one", async () => {
+    world.network = "down";
+    client.getProfile.mockRejectedValue(
+      new KiteApiError("tokenExpired", "profile", false),
+    );
+    manager.setSubscriptions("a", one());
+    await wait(5_000);
+    expect(status()).toBe("loginNeeded");
+    const count = world.sockets.length;
+    await wait(300_000);
+    expect(world.sockets).toHaveLength(count);
+
+    world.network = "up";
+    login("NEWTOKEN");
+    manager.sessionChanged();
+    await wait(3_000);
+    expect(status()).toBe("live");
+    expect(last().url).toContain("NEWTOKEN");
+  });
+
+  it("does not wait for the login check, and ignores a late answer", async () => {
+    let fail: (() => void) | undefined;
+    client.getProfile.mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          fail = () =>
+            reject(new KiteApiError("tokenExpired", "profile", false));
+        }),
+    );
+    world.network = "down";
+    manager.setSubscriptions("a", one());
+    await wait(8_000);
+    expect(client.getProfile).toHaveBeenCalledTimes(1);
+    expect(world.sockets.length).toBeGreaterThanOrEqual(4);
+    world.network = "up";
+    await wait(10_000);
+    expect(status()).toBe("live");
+    fail?.();
+    await wait(5_000);
+    expect(status()).toBe("live");
+  });
+
+  it("checks a new session even if an old check is still running", async () => {
+    client.getProfile.mockReturnValue(new Promise(() => undefined));
+    world.network = "down";
+    manager.setSubscriptions("a", one());
+    await wait(5_000);
+    client.getProfile.mockClear();
+    manager.sessionChanged();
+    await wait(5_000);
+    expect(client.getProfile).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["live", "opening", "waiting", "reading the session"])(
+    "stops at once on logout while %s",
+    async (moment) => {
+      if (moment === "live") {
+        manager.setSubscriptions("a", one());
+        await wait(3_000);
+      } else if (moment === "opening") {
+        world.network = "hang";
+        manager.setSubscriptions("a", one());
+        await wait(300);
+      } else if (moment === "waiting") {
+        world.network = "down";
+        manager.setSubscriptions("a", one());
+        await wait(8_000);
+      } else {
+        auth.getApiSession.mockImplementation(
+          () =>
+            new Promise((resolve) => {
+              setTimeout(
+                () => resolve({ apiKey: "k", accessToken: "t", createdAt: 1 }),
+                500,
+              );
+            }),
+        );
+        manager.setSubscriptions("a", one());
+        await wait(300);
+      }
+      const count = world.sockets.length;
+      manager.logoutStarted();
+      expect(openSockets()).toHaveLength(0);
+      expect(status()).toBe("loginNeeded");
+      // logout() may wait 15 seconds for Kite. Nothing may connect meanwhile.
+      manager.setSubscriptions("b", one(OTHER));
+      await wait(15_000);
+      expect(world.sockets).toHaveLength(count);
+      auth.getApiSession.mockResolvedValue(null);
+      manager.sessionChanged();
+      await wait(60_000);
+      expect(world.sockets).toHaveLength(count);
+      expect(status()).toBe("loginNeeded");
+    },
+  );
+
+  it("moves to the new login when the session changes while live", async () => {
+    manager.setSubscriptions("a", one());
+    await wait(3_000);
+    const old = last();
+    login("NEWTOKEN");
+    manager.sessionChanged();
+    expect(old.readyState).toBe(2);
+    await wait(3_000);
+    expect(status()).toBe("live");
+    expect(last().url).toContain("NEWTOKEN");
+  });
+});
+
+describe("ticks", () => {
+  it("keeps OI and depth in getLatest but not in the callback", async () => {
+    const socket = await liveSocket("full");
+    const ticks: Tick[] = [];
+    manager.onTicks((list) => ticks.push(...list));
+    socket.message(fullMessage(STOCK, 10_000, 77));
+    socket.message(ltpMessage(STOCK, 10_050));
+    expect(manager.getLatest(STOCK)).toMatchObject({ ltp: 100.5, oi: 77 });
+    expect(manager.getLatest(STOCK)?.depth?.buy[0]).toEqual({
+      quantity: 25,
+      price: 100,
+      orders: 3,
+    });
+    expect(ticks[1]).toEqual({
+      token: STOCK,
+      ltp: 100.5,
+      receivedAt: Date.now(),
+    });
+  });
+
+  it("forgets a token when its last owner leaves, and on logout", async () => {
+    const socket = await liveSocket();
+    const ticks = vi.fn();
+    manager.onTicks(ticks);
+    manager.setSubscriptions("b", one());
+    socket.message(ltpMessage(STOCK, 100));
+    manager.removeOwner("a");
+    expect(manager.getLatest(STOCK)?.ltp).toBe(1);
+    manager.removeOwner("b");
+    expect(manager.getLatest(STOCK)).toBeUndefined();
+    ticks.mockClear();
+    socket.message(ltpMessage(STOCK, 200));
+    expect(ticks).not.toHaveBeenCalled();
+    expect(manager.getLatest(STOCK)).toBeUndefined();
+
+    manager.setSubscriptions("a", one());
+    socket.message(ltpMessage(STOCK, 300));
+    expect(manager.getLatest(STOCK)?.ltp).toBe(3);
+    manager.logoutStarted();
+    expect(manager.getLatest(STOCK)).toBeUndefined();
+  });
+
+  it("survives broken callbacks and callbacks that leave", async () => {
+    const good = vi.fn();
+    const goodStatus = vi.fn();
+    const broken = () => {
+      throw new Error("broken");
+    };
+    manager.onStatus(broken);
+    manager.onStatus(goodStatus);
+    manager.onTicks(broken);
+    const leave = manager.onTicks(() => leave());
+    manager.onTicks(good);
+    const socket = await liveSocket();
+    socket.message(ltpMessage(STOCK, 100));
+    socket.message(ltpMessage(STOCK, 200));
+    expect(good).toHaveBeenCalledTimes(2);
+    expect(goodStatus).toHaveBeenLastCalledWith("live");
+  });
+
+  it("can be stopped from inside a status callback", async () => {
+    const ticks = vi.fn();
+    manager.onTicks(ticks);
+    manager.onStatus((value) => {
+      if (value === "live") {
+        manager.logoutStarted();
+      }
+    });
+    world.automatic = false;
+    manager.setSubscriptions("a", one());
+    await wait(200);
+    last().open();
+    last().message(ltpMessage(STOCK, 100));
+    expect(ticks).not.toHaveBeenCalled();
+    expect(openSockets()).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("counts bad and ignored packets and keeps the good ones", async () => {
+    const socket = await liveSocket();
+    socket.message(ltpMessage(256 + 3, 100));
+    socket.message(new ArrayBuffer(3));
+    expect(manager.getStreamStats()).toMatchObject({ ignored: 1, bad: 0 });
+    socket.message(ltpMessage(STOCK, 100).slice(0, 9));
+    expect(manager.getStreamStats()).toMatchObject({ ignored: 1, bad: 1 });
+  });
+});
+
+describe("keep awake", () => {
+  it("runs while waiting, also after a session change and in error", async () => {
+    world.network = "down";
+    getPlatformInfo.mockRejectedValue(new Error("no"));
+    manager.setSubscriptions("a", one());
+    await wait(1_000);
+    manager.sessionChanged();
+    await wait(60_000);
+    expect(getPlatformInfo).toHaveBeenCalledTimes(3);
+    await wait(60_000);
+    expect(status()).toBe("error");
+    expect(getPlatformInfo).toHaveBeenCalledTimes(6);
+    world.network = "up";
+    await wait(35_000);
+    getPlatformInfo.mockClear();
+    await wait(120_000);
+    expect(getPlatformInfo).not.toHaveBeenCalled();
+  });
+});
+
+describe("replay", () => {
+  /** IndexedDB needs real timers between its steps. */
+  async function settle<T>(promise: Promise<T>): Promise<T> {
+    let done = false;
+    const end = () => {
+      done = true;
+    };
+    promise.then(end, end);
+    while (!done) {
+      await wait(1);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    return promise;
+  }
+
+  beforeEach(() => {
+    // fake-indexeddb uses setImmediate, so leave that one real.
+    vi.useFakeTimers({
+      now: Date.UTC(2027, 0, 4, 5),
+      toFake: [
+        "Date",
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+      ],
+    });
+  });
+
+  async function record() {
+    const replay = await import("./replay");
+    const socket = await liveSocket("full");
+    const ticks: Tick[] = [];
+    const off = manager.onTicks((list) => ticks.push(...list));
+    replay.startRecording();
+    socket.message(fullMessage(STOCK, 10_000, 77));
+    await wait(1_000);
+    socket.message('{"type":"order","data":"PRIVATEORDER"}');
+    socket.message('{"type":"error","data":"PRIVATEORDER"}');
+    await wait(4_000);
+    socket.message(ltpMessage(STOCK, 10_050));
+    const info = await settle(replay.stopRecording("day"));
+    off();
+    const text = await settle(replay.exportRecording("day"));
+    await settle(replay.importRecording("copy", text));
+    return { ticks, text, info };
+  }
+
+  it("repeats the same ticks without Kite, with the original gaps", async () => {
+    const { ticks, text, info } = await record();
+    expect(info).toEqual({ frames: 2, bytes: 200, full: false });
+    for (const secret of ["PRIVATEORDER", "SECRETKEY", "SECRETTOKEN", "wss"]) {
+      expect(text).not.toContain(secret);
+      expect(JSON.stringify(manager.getStreamStats())).not.toContain(secret);
+    }
+    expect(manager.getStreamStats().textMessages).toBe(2);
+
+    const replayed: Tick[] = [];
+    const times: number[] = [];
+    manager.onTicks((list) => {
+      replayed.push(...list);
+      times.push(Date.now());
+    });
+    const count = world.sockets.length;
+    statuses.length = 0;
+    const done = manager.startReplay("copy", { speed: 1 });
+    while (replayed.length === 0) {
+      await wait(1);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    expect(openSockets()).toHaveLength(0);
+    // Changes during a replay are only remembered.
+    manager.setSubscriptions("b", one(OTHER));
+    manager.sessionChanged();
+    await wait(2_000);
+    expect(world.sockets).toHaveLength(count);
+    expect(statuses).toEqual(["idle"]);
+    await expect(manager.startReplay("copy", { speed: 1 })).rejects.toThrow(
+      "already running",
+    );
+    await wait(3_000);
+    await done;
+    expect(replayed).toEqual(ticks);
+    expect(times[1]! - times[0]!).toBe(5_000);
+
+    await wait(300);
+    expect(manager.getLatest(STOCK)).toBeUndefined();
+    expect(world.sockets).toHaveLength(count + 1);
+    last().open();
+    expect(last().sent[0]).toEqual({ a: "subscribe", v: [STOCK, OTHER] });
+  });
+
+  it("can be stopped, and stays logged out if logout came meanwhile", async () => {
+    await record();
+    const count = world.sockets.length;
+    const done = manager.startReplay("copy", { speed: 0.001 });
+    for (let index = 0; index < 20; index += 1) {
+      await wait(1);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    expect(status()).toBe("idle");
+    manager.logoutStarted();
+    manager.stopReplay();
+    await done;
+    await wait(60_000);
+    expect(world.sockets).toHaveLength(count);
+    expect(status()).toBe("loginNeeded");
+  });
+
+  it("leaves the real stream alone when it cannot start", async () => {
+    const socket = await liveSocket();
+    statuses.length = 0;
+    await expect(
+      settle(manager.startReplay("missing", { speed: 1 })),
+    ).rejects.toThrow("not found");
+    for (const speed of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(manager.startReplay("x", { speed })).rejects.toThrow(
+        "speed",
+      );
+    }
+    const open = vi
+      .spyOn(IDBDatabase.prototype, "transaction")
+      .mockImplementationOnce(() => {
+        throw new Error("database");
+      });
+    await expect(
+      settle(manager.startReplay("missing", { speed: 1 })),
+    ).rejects.toThrow("database");
+    open.mockRestore();
+    expect(statuses).toEqual([]);
+    expect(socket.readyState).toBe(1);
+  });
+
+  it("does not start after stopReplay() during loading", async () => {
+    await record();
+    const socket = last();
+    socket.message(new ArrayBuffer(1));
+    const done = manager.startReplay("copy", { speed: 0 });
+    manager.stopReplay();
+    await settle(done);
+    expect(socket.readyState).toBe(1);
+  });
+});
+
+describe("secrets and source", () => {
+  it("has the address in one file only and never logs", () => {
+    const folder = "src/background/stream";
+    const files = readdirSync(folder).filter(
+      (file) => !file.endsWith(".test.ts"),
+    );
+    const source = (file: string) => readFileSync(`${folder}/${file}`, "utf8");
+    expect(files.filter((f) => source(f).includes("ws.kite.trade"))).toEqual([
+      "connection.ts",
+    ]);
+    expect(files.filter((f) => /console\./u.test(source(f)))).toEqual([]);
+  });
+
+  it("encodes the key and token in the address", async () => {
+    login("a&b=c d");
+    manager.setSubscriptions("a", one());
+    await wait(300);
+    expect(last().url).toBe(
+      "wss://ws.kite.trade?api_key=SECRETKEY&access_token=a%26b%3Dc%20d",
+    );
+    expect(last().binaryType).toBe("arraybuffer");
+  });
+
+  it("writes nothing to the console", async () => {
+    const spies = (["log", "info", "warn", "error", "debug"] as const).map(
+      (name) => vi.spyOn(console, name),
+    );
+    world.network = "down";
+    manager.setSubscriptions("a", one());
+    await wait(60_000);
+    manager.logoutStarted();
+    for (const spy of spies) {
+      expect(spy).not.toHaveBeenCalled();
+    }
   });
 });

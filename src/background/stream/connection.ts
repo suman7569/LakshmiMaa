@@ -1,98 +1,72 @@
 import { getApiSession } from "../auth";
-import type { Mode } from "../../shared/types/stream";
+import type { SubscriptionPlan } from "./subscriptions";
 
-export type Attempt = {
-  number: number;
-  socket: WebSocket;
-  opened: boolean;
-  firstMessage: boolean;
-};
+export type Attempt = { socket: WebSocket };
 export type ConnectionCallbacks = {
-  onOpen: (attempt: Attempt) => void;
-  onMessage: (attempt: Attempt, data: unknown) => void;
-  onClose: (attempt: Attempt) => void;
-  onError: (attempt: Attempt) => void;
-  onSession?: (token: string) => void;
+  onSession: () => void;
+  onOpen: (socket: WebSocket) => void;
+  onMessage: (data: unknown) => void;
+  onClose: () => void;
 };
 
-let attemptNumber = 0;
-
+/** Opens one socket. Returns undefined if nobody is logged in. */
 export async function openAttempt(
+  isWanted: () => boolean,
   callbacks: ConnectionCallbacks,
-  wanted: () => boolean,
-  number?: number,
 ): Promise<Attempt | undefined> {
   const session = await getApiSession("stream");
-  if (!wanted() || !session) {
+  if (!session || !isWanted()) {
     return undefined;
   }
-  const attemptNumberValue = number ?? ++attemptNumber;
-  const url =
+  callbacks.onSession();
+  const socket = new WebSocket(
     `wss://ws.kite.trade?api_key=${encodeURIComponent(session.apiKey)}` +
-    `&access_token=${encodeURIComponent(session.accessToken)}`;
-  const socket = new WebSocket(url);
+      `&access_token=${encodeURIComponent(session.accessToken)}`,
+  );
   socket.binaryType = "arraybuffer";
-  const attempt: Attempt = {
-    number: attemptNumberValue,
-    socket,
-    opened: false,
-    firstMessage: false,
-  };
-  callbacks.onSession?.(session.accessToken);
+  // Late events of an old socket are ignored by the isWanted check.
   socket.onopen = () => {
-    if (wanted()) {
-      attempt.opened = true;
-      callbacks.onOpen(attempt);
+    if (isWanted()) {
+      callbacks.onOpen(socket);
     }
   };
   socket.onmessage = (event) => {
-    if (wanted()) {
-      attempt.firstMessage = true;
-      callbacks.onMessage(attempt, event.data);
+    if (isWanted()) {
+      callbacks.onMessage(event.data);
     }
   };
   socket.onclose = () => {
-    if (wanted()) {
-      callbacks.onClose(attempt);
+    if (isWanted()) {
+      callbacks.onClose();
     }
   };
-  socket.onerror = () => {
-    if (wanted()) {
-      callbacks.onError(attempt);
-    }
-  };
-  return attempt;
+  return { socket };
 }
 
+/** Drops the socket at once. Its close event may never come when offline. */
 export function closeAttempt(attempt: Attempt | undefined): void {
   if (!attempt) {
     return;
   }
-  attempt.socket.onopen = null;
-  attempt.socket.onmessage = null;
-  attempt.socket.onclose = null;
-  attempt.socket.onerror = null;
+  const { socket } = attempt;
+  socket.onopen = null;
+  socket.onmessage = null;
+  socket.onclose = null;
   try {
-    attempt.socket.close();
+    socket.close();
   } catch {
-    // Closing is best effort; the attempt is dropped at once.
+    // The socket is already dropped.
   }
 }
 
-export function sendSubscriptions(
-  socket: WebSocket,
-  desired: Map<number, Mode>,
-): void {
-  const tokens = Array.from(desired.keys());
-  if (tokens.length) {
-    socket.send(JSON.stringify({ a: "subscribe", v: tokens }));
+export function sendPlan(socket: WebSocket, plan: SubscriptionPlan): void {
+  if (plan.unsubscribe.length) {
+    socket.send(JSON.stringify({ a: "unsubscribe", v: plan.unsubscribe }));
   }
-  for (const mode of ["ltp", "quote", "full"] as const) {
-    const values = Array.from(desired)
-      .filter(([, value]) => value === mode)
-      .map(([token]) => token);
-    if (values.length) {
-      socket.send(JSON.stringify({ a: "mode", v: [mode, values] }));
-    }
+  if (plan.subscribe.length) {
+    socket.send(JSON.stringify({ a: "subscribe", v: plan.subscribe }));
+  }
+  for (const { mode, tokens } of plan.mode) {
+    socket.send(JSON.stringify({ a: "mode", v: [mode, tokens] }));
   }
 }
