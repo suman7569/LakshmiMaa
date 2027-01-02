@@ -14,11 +14,16 @@ beforeEach(() => {
   vi.resetModules();
   vi.stubGlobal("chrome", {
     runtime: {
+      id: "test",
       getManifest: () => ({ version: "0.1.0" }),
+      getURL: (path: string) => `chrome-extension://test/${path}`,
       onMessage: {
         addListener: (addedListener: MessageListener) => {
           listener = addedListener;
         },
+      },
+      onConnect: {
+        addListener: vi.fn(),
       },
     },
     storage: {
@@ -57,7 +62,7 @@ describe("background worker", () => {
 
     listener?.(
       { type: "PING" },
-      {} as chrome.runtime.MessageSender,
+      { id: "test" } as chrome.runtime.MessageSender,
       sendResponse,
     );
 

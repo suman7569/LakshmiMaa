@@ -11,6 +11,12 @@ import {
   logout,
   startLogin,
 } from "./auth";
+import { handleRequest as registerRequest, startPagePorts } from "./pages";
+
+startPagePorts();
+registerRequest("ping", () => ({
+  version: chrome.runtime.getManifest().version,
+}));
 
 void chrome.storage.local
   .setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" })
