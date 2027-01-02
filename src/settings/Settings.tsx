@@ -143,7 +143,7 @@ export function Settings() {
     loadState.view.damaged === true;
 
   return (
-    <PageShell title="Settings">
+    <PageShell title="Settings" current="settings">
       <section className="settings-section">
         <h2>Kite Connect keys</h2>
         <p className="storage-note">

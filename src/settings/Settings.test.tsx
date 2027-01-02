@@ -49,6 +49,15 @@ beforeEach(() => {
 });
 
 describe("Settings", () => {
+  it("has a Dashboard link to dashboard.html", async () => {
+    render(<Settings />);
+    await screen.findByText("Create a Kite Connect app.");
+    expect(screen.getByRole("link", { name: "Dashboard" })).toHaveAttribute(
+      "href",
+      "dashboard.html",
+    );
+  });
+
   it("saves, replaces, cancels, and deletes keys", async () => {
     render(<Settings />);
     await screen.findByText("Create a Kite Connect app.");
