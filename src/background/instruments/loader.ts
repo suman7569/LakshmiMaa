@@ -4,12 +4,16 @@ import { getApiSession } from "../auth";
 import { KiteApiError } from "../kite/errors";
 import { dataDay } from "./dataDay";
 import { parseInstruments } from "./parser";
-import { readMetaAndLookup, saveExchange } from "./store";
+import { cleanup, readMeta, saveExchange } from "./store";
 
 const ALL: Exchange[] = ["NSE", "NFO", "BSE", "BFO"];
 const loads = new Map<Exchange, Promise<ExchangeStatus>>();
 const cooldowns = new Map<Exchange, number>();
 const sessionTokens = new Map<Exchange, string>();
+const cooldownProblems = new Map<
+  Exchange,
+  "download" | "badFile" | "storageFull" | "storage"
+>();
 
 export async function ensureInstruments(
   exchanges: Exchange[] = ALL,
@@ -34,9 +38,16 @@ async function ensureExchange(exchange: Exchange): Promise<ExchangeStatus> {
 
 async function loadExchange(exchange: Exchange): Promise<ExchangeStatus> {
   const currentDay = dataDay();
-  const metaLookup = await readMetaAndLookup(exchange);
-  const old = metaLookup.meta;
-  if (old?.dataDay === currentDay && metaLookup.lookup) {
+  let old;
+  try {
+    old = await readMeta(exchange);
+  } catch {
+    return error(exchange, "storage");
+  }
+  if (old?.dataDay === currentDay) {
+    if (old.cleanupNeeded) {
+      await cleanup(exchange).catch(() => undefined);
+    }
     return ready(exchange, old);
   }
   const cooldown = cooldowns.get(exchange) ?? 0;
@@ -52,7 +63,8 @@ async function loadExchange(exchange: Exchange): Promise<ExchangeStatus> {
     return old ? stale(exchange, old, "download") : error(exchange, "download");
   }
   if (cooldown > Date.now() && sessionTokens.get(exchange) === currentToken) {
-    return old ? stale(exchange, old, "download") : error(exchange, "download");
+    const problem = cooldownProblems.get(exchange) ?? "download";
+    return old ? stale(exchange, old, problem) : error(exchange, problem);
   }
   let text: string;
   const token = currentToken;
@@ -66,6 +78,7 @@ async function loadExchange(exchange: Exchange): Promise<ExchangeStatus> {
         : "download";
     if (code === "download") {
       cooldowns.set(exchange, Date.now() + 60_000);
+      cooldownProblems.set(exchange, "download");
       if (token) {
         sessionTokens.set(exchange, token);
       }
@@ -75,6 +88,7 @@ async function loadExchange(exchange: Exchange): Promise<ExchangeStatus> {
   const parsed = parseInstruments(text, exchange);
   if (!parsed) {
     cooldowns.set(exchange, Date.now() + 60_000);
+    cooldownProblems.set(exchange, "badFile");
     if (token) {
       sessionTokens.set(exchange, token);
     }
@@ -88,6 +102,7 @@ async function loadExchange(exchange: Exchange): Promise<ExchangeStatus> {
     (old && parsed.instruments.length < old.count * 0.5)
   ) {
     cooldowns.set(exchange, Date.now() + 60_000);
+    cooldownProblems.set(exchange, "badFile");
     if (token) {
       sessionTokens.set(exchange, token);
     }
@@ -105,11 +120,17 @@ async function loadExchange(exchange: Exchange): Promise<ExchangeStatus> {
       count: parsed.instruments.length,
     });
   } catch (saveError) {
+    const saveErrorName =
+      typeof saveError === "object" && saveError !== null && "name" in saveError
+        ? String(saveError.name)
+        : "";
     const problem =
-      saveError instanceof DOMException &&
-      saveError.name === "QuotaExceededError"
-        ? "storageFull"
-        : "storage";
+      saveErrorName === "QuotaExceededError" ? "storageFull" : "storage";
+    cooldowns.set(exchange, Date.now() + 60_000);
+    cooldownProblems.set(exchange, problem);
+    if (token) {
+      sessionTokens.set(exchange, token);
+    }
     return old ? stale(exchange, old, problem) : error(exchange, problem);
   }
 }

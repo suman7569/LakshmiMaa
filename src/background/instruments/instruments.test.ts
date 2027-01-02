@@ -1,10 +1,15 @@
 import "fake-indexeddb/auto";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { dataDay, istToday } from "./dataDay";
 import { parseInstruments } from "./parser";
 
 const HEADER =
   "instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick_size,lot_size,instrument_type,segment,exchange";
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2027-01-02T04:30:00Z"));
+});
 
 describe("instrument parser", () => {
   it("parses equities, index, future, call, put, comma and empty name", () => {
@@ -72,6 +77,19 @@ describe("instrument parser", () => {
     const parsed = parseInstruments(csv, "NSE");
     expect(parsed?.instruments).toHaveLength(1);
     expect(parsed?.badRows).toBe(2);
+  });
+
+  it("skips equities and indices with nonnumeric or negative lot/tick", () => {
+    const csv = [
+      HEADER,
+      '1,1,BADLOT,"BAD",0,,0,x,1,EQ,NSE,NSE',
+      '2,2,BADTICK,"BAD",0,,0,0.1,-1,EQ,NSE,NSE',
+      '3,3,GOOD,"GOOD",0,,0,0.1,1,EQ,NSE,NSE',
+      '4,4,BADINDEX,"BAD",0,,0,x,0,EQ,INDICES,NSE',
+    ].join("\n");
+    const parsed = parseInstruments(csv, "NSE");
+    expect(parsed?.instruments.map((row) => row.symbol)).toEqual(["GOOD"]);
+    expect(parsed?.badRows).toBe(3);
   });
 });
 

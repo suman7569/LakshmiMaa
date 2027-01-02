@@ -72,6 +72,8 @@ export function parseInstruments(
     const strike = Number(raw.strike);
     const lotSize = Number(raw.lot_size);
     const tickSize = Number(raw.tick_size);
+    const lotText = String(raw.lot_size ?? "").trim();
+    const tickText = String(raw.tick_size ?? "").trim();
     if (
       !Number.isInteger(token) ||
       token <= 0 ||
@@ -114,6 +116,18 @@ export function parseInstruments(
       continue;
     }
     const derivative = type === "FUT" || type === "CE" || type === "PE";
+    if (
+      !derivative &&
+      (!lotText ||
+        !Number.isFinite(lotSize) ||
+        lotSize < 0 ||
+        !tickText ||
+        !Number.isFinite(tickSize) ||
+        tickSize < 0)
+    ) {
+      badRows += 1;
+      continue;
+    }
     if (
       derivative &&
       (!name ||

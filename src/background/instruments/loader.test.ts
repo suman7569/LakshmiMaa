@@ -14,6 +14,8 @@ const NFO_FUT = "1,1,NIFTY27JANFUT,NIFTY,0,2027-01-25,0,0.1,65,FUT,NFO-FUT,NFO";
 
 beforeEach(() => {
   vi.resetModules();
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2027-01-02T04:30:00Z"));
   clientMocks.getInstrumentsCsv.mockReset();
   authMocks.getApiSession.mockReset();
   authMocks.getApiSession.mockResolvedValue({
@@ -36,6 +38,39 @@ describe("instrument loader", () => {
       { state: "ready" },
     ]);
     expect(clientMocks.getInstrumentsCsv).not.toHaveBeenCalled();
+  });
+
+  it("current data ensure reads only meta", async () => {
+    const store = await import("./store");
+    await store.setDatabaseNameForTests("oc05-meta-only");
+    await store.saveExchange("NSE", "2027-01-02", [equity("OLD", 1)], 0);
+    const transaction = vi.spyOn(IDBDatabase.prototype, "transaction");
+    const loader = await import("./loader");
+    await loader.ensureInstruments(["NSE"]);
+    expect(transaction).toHaveBeenCalledWith("meta", "readonly");
+    expect(transaction).not.toHaveBeenCalledWith(
+      ["meta", "lookups"],
+      "readonly",
+    );
+    transaction.mockRestore();
+  });
+
+  it("data saved at 7 AM is used at 8:29 and downloaded at 8:30", async () => {
+    const store = await import("./store");
+    await store.setDatabaseNameForTests("oc05-day-switch");
+    await store.saveExchange("NSE", "2027-01-01", [equity("OLD", 1)], 0);
+    clientMocks.getInstrumentsCsv.mockResolvedValue(`${HEADER}\n${EQUITY}`);
+    const loader = await import("./loader");
+    vi.setSystemTime(new Date("2027-01-02T02:59:00Z"));
+    await expect(loader.ensureInstruments(["NSE"])).resolves.toMatchObject([
+      { state: "ready", dataDay: "2027-01-01" },
+    ]);
+    expect(clientMocks.getInstrumentsCsv).not.toHaveBeenCalled();
+    vi.setSystemTime(new Date("2027-01-02T03:00:00Z"));
+    await expect(loader.ensureInstruments(["NSE"])).resolves.toMatchObject([
+      { state: "ready", dataDay: "2027-01-02" },
+    ]);
+    expect(clientMocks.getInstrumentsCsv).toHaveBeenCalledTimes(1);
   });
 
   it("two calls at once make one download per exchange", async () => {
@@ -97,6 +132,7 @@ describe("instrument loader", () => {
       accessToken: "newtoken",
       createdAt: 2,
     });
+
     await loader.ensureInstruments(["NSE"]);
     expect(clientMocks.getInstrumentsCsv).toHaveBeenCalledTimes(2);
   });

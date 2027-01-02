@@ -8,6 +8,7 @@ export type Meta = {
   count: number;
   badRows: number;
   savedAt: number;
+  cleanupNeeded?: boolean;
 };
 export type Lookup = {
   exchange: Exchange;
@@ -16,16 +17,20 @@ export type Lookup = {
   symbolPositions: Int32Array;
   names: string;
   namePositions: Int32Array;
+  lowerSymbols: string;
+  lowerNames: string;
   tokens: Int32Array;
-  exchanges: string;
-  segments: string;
-  types: string;
-  expiries: string;
+  exchangeCodes: Uint8Array;
+  segmentCodes: Uint8Array;
+  typeCodes: Uint8Array;
+  expiryCodes: Uint8Array;
+  distinctExchanges: Exchange[];
+  distinctSegments: string[];
+  distinctTypes: Instrument["type"][];
+  distinctExpiries: string[];
   strikes: Float64Array;
   lotSizes: Float64Array;
   tickSizes: Float64Array;
-  idMap: Record<string, number>;
-  tokenMap: Record<string, number>;
   groups: { name: string; expiry: string; hasOptions: boolean }[];
   count: number;
 };
@@ -44,19 +49,60 @@ interface Schema extends DBSchema {
 let databaseName = "lakshmi-instruments";
 let dbPromise: Promise<IDBPDatabase<Schema>> | undefined;
 const saving = new Set<string>();
+let transactionOverride:
+  | ((
+      storeNames: string | string[],
+      mode: IDBTransactionMode | undefined,
+      original: (
+        storeNames: string | string[],
+        mode?: IDBTransactionMode,
+      ) => unknown,
+    ) => unknown)
+  | undefined;
 
 function db(): Promise<IDBPDatabase<Schema>> {
-  dbPromise ??= openDB<Schema>(databaseName, 1, {
-    upgrade(database) {
-      database.createObjectStore("meta", { keyPath: "exchange" });
-      database.createObjectStore("groups", {
-        keyPath: ["exchange", "version", "groupKey"],
-      });
-      database.createObjectStore("lookups", {
-        keyPath: ["exchange", "version"],
-      });
-    },
-  });
+  if (!dbPromise) {
+    const promise = openDB<Schema>(databaseName, 2, {
+      upgrade(database) {
+        if (database.objectStoreNames.contains("meta")) {
+          database.deleteObjectStore("meta");
+        }
+        if (database.objectStoreNames.contains("groups")) {
+          database.deleteObjectStore("groups");
+        }
+        if (database.objectStoreNames.contains("lookups")) {
+          database.deleteObjectStore("lookups");
+        }
+        database.createObjectStore("meta", { keyPath: "exchange" });
+        database.createObjectStore("groups", {
+          keyPath: ["exchange", "version", "groupKey"],
+        });
+        database.createObjectStore("lookups", {
+          keyPath: ["exchange", "version"],
+        });
+      },
+    });
+    const wrapped = promise.catch((error) => {
+      if (dbPromise === wrapped) {
+        dbPromise = undefined;
+      }
+      throw error;
+    });
+    dbPromise = wrapped;
+    void promise.then(
+      (database) => {
+        const closeable = database as typeof database & {
+          addEventListener?: (type: "close", listener: () => void) => void;
+        };
+        closeable.addEventListener?.("close", () => {
+          if (dbPromise === wrapped) {
+            dbPromise = undefined;
+          }
+        });
+      },
+      () => undefined,
+    );
+  }
   return dbPromise;
 }
 
@@ -64,8 +110,37 @@ export async function setDatabaseNameForTests(name: string): Promise<void> {
   if (dbPromise) {
     (await dbPromise).close();
   }
+
   dbPromise = undefined;
   databaseName = name;
+}
+
+export async function setTransactionForTests(
+  override?: (
+    storeNames: string | string[],
+    mode: IDBTransactionMode | undefined,
+    original: (
+      storeNames: string | string[],
+      mode?: IDBTransactionMode,
+    ) => unknown,
+  ) => unknown,
+): Promise<void> {
+  transactionOverride = override;
+  const database = await db();
+  const original = database.transaction.bind(database) as unknown as (
+    storeNames: string | string[],
+    mode?: IDBTransactionMode,
+  ) => unknown;
+  const mutable = database as unknown as {
+    transaction: (
+      storeNames: string | string[],
+      mode?: IDBTransactionMode,
+    ) => unknown;
+  };
+  mutable.transaction = (storeNames, mode) =>
+    transactionOverride
+      ? transactionOverride(storeNames, mode, original)
+      : original(storeNames, mode);
 }
 
 export async function readMeta(exchange: Exchange): Promise<Meta | undefined> {
@@ -78,6 +153,31 @@ export async function readMetaAndLookup(
   const database = await db();
   const tx = database.transaction(["meta", "lookups"], "readonly");
   const meta = await tx.objectStore("meta").get(exchange);
+  const lookup = meta
+    ? await tx.objectStore("lookups").get([exchange, meta.version])
+    : undefined;
+  await tx.done;
+  if (meta && lookup) {
+    return { meta, lookup };
+  }
+
+  if (meta) {
+    return { meta };
+  }
+  return {};
+}
+
+export async function readMetaAndLookupCached(
+  exchange: Exchange,
+  cached?: { version: string; lookup: Lookup },
+): Promise<{ meta?: Meta; lookup?: Lookup }> {
+  const database = await db();
+  const tx = database.transaction(["meta", "lookups"], "readonly");
+  const meta = await tx.objectStore("meta").get(exchange);
+  if (meta && cached && cached.version === meta.version) {
+    await tx.done;
+    return { meta, lookup: cached.lookup };
+  }
   const lookup = meta
     ? await tx.objectStore("lookups").get([exchange, meta.version])
     : undefined;
@@ -129,15 +229,19 @@ export async function saveExchange(
     const lookup = buildLookup(exchange, version, instruments);
     const groups = buildGroups(exchange, version, instruments);
     const writeTx = database.transaction(["groups", "lookups"], "readwrite");
+    const writeDone = writeTx.done;
+    void writeDone.catch(() => undefined);
     for (const group of groups) {
       await writeTx.objectStore("groups").put(group);
     }
     await writeTx.objectStore("lookups").put(lookup);
-    await writeTx.done;
+    await writeDone;
     if (beforeMeta) {
       await beforeMeta();
     }
     const metaTx = database.transaction("meta", "readwrite");
+    const metaDone = metaTx.done;
+    void metaDone.catch(() => undefined);
     await metaTx.objectStore("meta").put({
       exchange,
       version,
@@ -146,11 +250,15 @@ export async function saveExchange(
       badRows,
       savedAt: Date.now(),
     });
-    await metaTx.done;
+    await metaDone;
     if (oldMeta?.version !== version) {
-      await deleteVersion(exchange, oldMeta?.version);
+      try {
+        await deleteVersion(exchange, oldMeta?.version);
+      } catch {
+        await markCleanupNeeded(exchange);
+      }
     }
-    await cleanup(exchange);
+    await cleanup(exchange).catch(() => undefined);
   } finally {
     saving.delete(version);
   }
@@ -165,21 +273,31 @@ export async function deleteVersion(
   }
   const database = await db();
   const tx = database.transaction(["groups", "lookups"], "readwrite");
-  const groupKeys = await tx.objectStore("groups").getAllKeys();
+  const done = tx.done;
+  void done.catch(() => undefined);
+  const groupRange = IDBKeyRange.bound(
+    [exchange, version, ""],
+    [exchange, version, "\uffff"],
+  );
+  const groupKeys = await tx.objectStore("groups").getAllKeys(groupRange);
   for (const key of groupKeys) {
-    if (key[0] === exchange && key[1] === version) {
-      await tx.objectStore("groups").delete(key);
-    }
+    await tx.objectStore("groups").delete(key);
   }
   await tx.objectStore("lookups").delete([exchange, version]);
-  await tx.done;
+  await done;
 }
 
 export async function cleanup(exchange: Exchange): Promise<void> {
   const database = await db();
   const meta = await database.get("meta", exchange);
   const tx = database.transaction(["groups", "lookups"], "readwrite");
-  const groupKeys = await tx.objectStore("groups").getAllKeys();
+  const done = tx.done;
+  void done.catch(() => undefined);
+  const groupRange = IDBKeyRange.bound(
+    [exchange, "", ""],
+    [exchange, "\uffff", "\uffff"],
+  );
+  const groupKeys = await tx.objectStore("groups").getAllKeys(groupRange);
   for (const key of groupKeys) {
     if (
       key[0] === exchange &&
@@ -189,7 +307,8 @@ export async function cleanup(exchange: Exchange): Promise<void> {
       await tx.objectStore("groups").delete(key);
     }
   }
-  const lookupKeys = await tx.objectStore("lookups").getAllKeys();
+  const lookupRange = IDBKeyRange.bound([exchange, ""], [exchange, "\uffff"]);
+  const lookupKeys = await tx.objectStore("lookups").getAllKeys(lookupRange);
   for (const key of lookupKeys) {
     if (
       key[0] === exchange &&
@@ -199,7 +318,26 @@ export async function cleanup(exchange: Exchange): Promise<void> {
       await tx.objectStore("lookups").delete(key);
     }
   }
-  await tx.done;
+
+  await done;
+  if (meta?.cleanupNeeded) {
+    const metaTx = database.transaction("meta", "readwrite");
+    await metaTx.objectStore("meta").put({
+      ...meta,
+      cleanupNeeded: false,
+    });
+    await metaTx.done;
+  }
+}
+
+async function markCleanupNeeded(exchange: Exchange): Promise<void> {
+  const database = await db();
+  const meta = await database.get("meta", exchange);
+  if (meta) {
+    const tx = database.transaction("meta", "readwrite");
+    await tx.objectStore("meta").put({ ...meta, cleanupNeeded: true });
+    await tx.done;
+  }
 }
 
 function buildGroups(
@@ -211,7 +349,9 @@ function buildGroups(
     const map = new Map<string, Instrument[]>();
     for (const instrument of instruments) {
       if (
-        (instrument.type === "CE" || instrument.type === "PE") &&
+        (instrument.type === "CE" ||
+          instrument.type === "PE" ||
+          instrument.type === "FUT") &&
         instrument.expiry
       ) {
         const key = `${instrument.name}\u0000${instrument.expiry}`;
@@ -256,10 +396,24 @@ function buildLookup(
   const strikes: number[] = [];
   const lotSizes: number[] = [];
   const tickSizes: number[] = [];
-  const idMap: Record<string, number> = {};
-  const tokenMap: Record<string, number> = {};
+  const lowerSymbols: string[] = [];
+  const lowerNames: string[] = [];
+  const exchangeCodes: number[] = [];
+  const segmentCodes: number[] = [];
+  const typeCodes: number[] = [];
+  const expiryCodes: number[] = [];
+  const distinctExchanges: Exchange[] = [];
+  const distinctSegments: string[] = [];
+  const distinctTypes: Instrument["type"][] = [];
+  const distinctExpiries: string[] = [];
   for (let index = 0; index < instruments.length; index += 1) {
     const instrument = instruments[index]!;
+    lowerSymbols.push(instrument.symbol.toLowerCase());
+    lowerNames.push(instrument.name.toLowerCase());
+    exchangeCodes.push(codeFor(distinctExchanges, instrument.exchange));
+    segmentCodes.push(codeFor(distinctSegments, instrument.segment));
+    typeCodes.push(codeFor(distinctTypes, instrument.type));
+    expiryCodes.push(codeFor(distinctExpiries, instrument.expiry ?? ""));
     const symbolStart = symbolText.length + (index === 0 ? 0 : 1);
     symbolText += `${index ? "\u001f" : ""}${instrument.symbol}`;
     symbolPositions.push(symbolStart, symbolText.length);
@@ -274,29 +428,33 @@ function buildLookup(
     strikes.push(instrument.strike ?? NaN);
     lotSizes.push(instrument.lotSize);
     tickSizes.push(instrument.tickSize);
-    idMap[instrument.id] = index;
-    tokenMap[String(instrument.token)] = index;
+  }
+  const groupMap = new Map<
+    string,
+    { name: string; expiry: string; hasOptions: boolean }
+  >();
+  for (const instrument of instruments) {
+    if (
+      (instrument.type === "CE" ||
+        instrument.type === "PE" ||
+        instrument.type === "FUT") &&
+      instrument.expiry
+    ) {
+      const key = `${instrument.name}\u0000${instrument.expiry}`;
+      const group = groupMap.get(key) ?? {
+        name: instrument.name,
+        expiry: instrument.expiry,
+        hasOptions: false,
+      };
+      if (instrument.type === "CE" || instrument.type === "PE") {
+        group.hasOptions = true;
+      }
+      groupMap.set(key, group);
+    }
   }
   const groups =
     exchange === "NFO" || exchange === "BFO"
-      ? Array.from(
-          new Map(
-            instruments
-              .filter(
-                (instrument) =>
-                  (instrument.type === "CE" || instrument.type === "PE") &&
-                  instrument.expiry,
-              )
-              .map((instrument) => [
-                `${instrument.name}\u0000${instrument.expiry}`,
-                {
-                  name: instrument.name,
-                  expiry: instrument.expiry!,
-                  hasOptions: true,
-                },
-              ]),
-          ).values(),
-        )
+      ? Array.from(groupMap.values())
       : [];
   return {
     exchange,
@@ -305,17 +463,30 @@ function buildLookup(
     symbolPositions: Int32Array.from(symbolPositions),
     names: nameText,
     namePositions: Int32Array.from(namePositions),
+    lowerSymbols: lowerSymbols.join("\u001f"),
+    lowerNames: lowerNames.join("\u001f"),
     tokens: Int32Array.from(tokens),
-    exchanges: exchanges.join("\u001f"),
-    segments: segments.join("\u001f"),
-    types: types.join("\u001f"),
-    expiries: expiries.join("\u001f"),
+    exchangeCodes: Uint8Array.from(exchangeCodes),
+    segmentCodes: Uint8Array.from(segmentCodes),
+    typeCodes: Uint8Array.from(typeCodes),
+    expiryCodes: Uint8Array.from(expiryCodes),
+    distinctExchanges,
+    distinctSegments,
+    distinctTypes,
+    distinctExpiries,
     strikes: Float64Array.from(strikes),
     lotSizes: Float64Array.from(lotSizes),
     tickSizes: Float64Array.from(tickSizes),
-    idMap,
-    tokenMap,
     groups,
     count: instruments.length,
   };
+}
+
+function codeFor<T>(values: T[], value: T): number {
+  const position = values.indexOf(value);
+  if (position >= 0) {
+    return position;
+  }
+  values.push(value);
+  return values.length - 1;
 }
