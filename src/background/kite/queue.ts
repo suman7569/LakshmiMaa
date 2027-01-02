@@ -2,6 +2,7 @@ import { KiteApiError } from "./errors";
 
 type QueueItem = {
   signal?: AbortSignal;
+  endpoint: string;
   task: () => Promise<unknown>;
   resolve: (value: unknown) => void;
   reject: (reason: unknown) => void;
@@ -23,18 +24,20 @@ export class RequestQueue {
   execute<T>(
     signal: AbortSignal | undefined,
     task: () => Promise<T>,
+    endpoint = "queue",
   ): Promise<T> {
     if (signal?.aborted) {
-      return Promise.reject(new KiteApiError("cancelled", "queue", false));
+      return Promise.reject(new KiteApiError("cancelled", endpoint, false));
     }
     return new Promise<T>((resolve, reject) => {
       signal?.addEventListener(
         "abort",
-        () => reject(new KiteApiError("cancelled", "queue", false)),
+        () => reject(new KiteApiError("cancelled", endpoint, false)),
         { once: true },
       );
       this.items.push({
         ...(signal ? { signal } : {}),
+        endpoint,
         task,
         resolve: resolve as (value: unknown) => void,
         reject,
@@ -58,36 +61,45 @@ export class RequestQueue {
         break;
       }
       if (item.signal?.aborted) {
-        item.reject(new KiteApiError("cancelled", "queue", false));
+        item.reject(new KiteApiError("cancelled", item.endpoint, false));
         continue;
       }
-      const now = Date.now();
-      const startAt = Math.max(now, this.nextStart, this.pausedUntil);
-      if (startAt > now) {
-        await sleep(startAt - now, item.signal);
+      let startAt: number;
+      while (true) {
+        const now = Date.now();
+        startAt = Math.max(now, this.nextStart, this.pausedUntil);
+        if (startAt <= now) {
+          break;
+        }
+        try {
+          await sleep(startAt - now, item.signal, item.endpoint);
+        } catch (error) {
+          item.reject(error);
+          continue;
+        }
       }
       if (item.signal?.aborted) {
-        item.reject(new KiteApiError("cancelled", "queue", false));
+        item.reject(new KiteApiError("cancelled", item.endpoint, false));
         continue;
       }
       this.nextStart =
         Math.max(startAt, Date.now()) + this.interval + this.safety;
-      try {
-        item.resolve(await item.task());
-      } catch (error) {
-        item.reject(error);
-      }
+      void Promise.resolve().then(item.task).then(item.resolve, item.reject);
     }
     this.running = false;
   }
 }
 
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+function sleep(
+  ms: number,
+  signal?: AbortSignal,
+  endpoint = "queue",
+): Promise<void> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(resolve, ms);
     const abort = () => {
       clearTimeout(timer);
-      reject(new KiteApiError("cancelled", "queue", false));
+      reject(new KiteApiError("cancelled", endpoint, false));
     };
     signal?.addEventListener("abort", abort, { once: true });
   });

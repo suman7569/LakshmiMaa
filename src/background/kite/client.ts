@@ -40,20 +40,60 @@ export type KiteProfile = {
   products: string[];
   orderTypes: string[];
 };
-export type KitePosition = Record<string, unknown>;
+export type KitePosition = {
+  tradingSymbol: string;
+  exchange: string;
+  product: string;
+  instrumentToken: number;
+  quantity: number;
+  overnightQuantity: number;
+  multiplier: number;
+  averagePrice: number;
+  closePrice: number;
+  lastPrice: number;
+  value: number;
+  pnl: number;
+  m2m: number;
+  unrealised: number;
+  realised: number;
+  buyQuantity: number;
+  buyPrice: number;
+  buyValue: number;
+  buyM2m: number;
+  sellQuantity: number;
+  sellPrice: number;
+  sellValue: number;
+  sellM2m: number;
+  dayBuyQuantity: number;
+  dayBuyPrice: number;
+  dayBuyValue: number;
+  daySellQuantity: number;
+  daySellPrice: number;
+  daySellValue: number;
+};
 export type KitePositions = { net: KitePosition[]; day: KitePosition[] };
 export type KiteQuote = {
   instrumentToken?: string | number;
   lastPrice: number;
-  change?: number;
+  netChange?: number;
   timestamp?: string;
   ohlc?: { open: number; high: number; low: number; close: number };
   depth?: {
-    buy?: Record<string, unknown>[];
-    sell?: Record<string, unknown>[];
+    buy?: { price: number; quantity: number; orders: number }[];
+    sell?: { price: number; quantity: number; orders: number }[];
   };
   volume?: number;
+  // Confirm OI with a real account.
   oi?: number;
+  lastTradeTime?: string;
+  lastQuantity?: number;
+  averagePrice?: number;
+  buyQuantity?: number;
+  sellQuantity?: number;
+  oiDayHigh?: number;
+  oiDayLow?: number;
+  lowerCircuitLimit?: number;
+  upperCircuitLimit?: number;
 };
 export type KiteCandle = {
   timestamp: string;
@@ -83,6 +123,7 @@ const shared = new Map<
     cancelled: number;
   }
 >();
+const expiredTokens = new Set<string>();
 
 export async function getProfile(o?: Options): Promise<KiteProfile> {
   return requestJson(
@@ -111,7 +152,10 @@ export async function getPositions(o?: Options): Promise<KitePositions> {
     generalQueue,
     positionsSchema,
     o?.signal,
-    (parsed) => ({ net: parsed.data.net, day: parsed.data.day }),
+    (parsed) => ({
+      net: parsed.data.net.map(toPosition),
+      day: parsed.data.day.map(toPosition),
+    }),
   );
 }
 
@@ -128,42 +172,19 @@ export async function getQuotes(
     throw new KiteApiError("notLoggedIn", "quotes", false);
   }
   const key = `quotes:${session.accessToken}:${unique.join(",")}`;
-  return sharedCall(key, o?.signal, async (signal) => {
-    const result: Record<string, KiteQuote> = {};
-    for (const batch of split(unique, 500)) {
-      Object.assign(result, await fetchQuoteBatchWith501(batch, signal));
-    }
-
-    async function fetchQuoteBatchWith501(
-      instruments: string[],
-      signal: AbortSignal,
-    ): Promise<Record<string, KiteQuote>> {
-      try {
-        return await fetchQuoteBatch(instruments, signal);
-      } catch (error) {
-        if (
-          error instanceof KiteApiError &&
-          error.status === 501 &&
-          instruments.length > 1
-        ) {
-          const result: Record<string, KiteQuote> = {};
-          const midpoint = Math.ceil(instruments.length / 2);
-          const left = await fetchQuoteBatchWith501(
-            instruments.slice(0, midpoint),
-            signal,
-          );
-          const right = await fetchQuoteBatchWith501(
-            instruments.slice(midpoint),
-            signal,
-          );
-          Object.assign(result, left, right);
-          return result;
-        }
-        throw error;
+  return sharedCall(
+    key,
+    o?.signal,
+    async (signal) => {
+      const result: Record<string, KiteQuote> = {};
+      for (const batch of split(unique, 500)) {
+        Object.assign(result, await fetchQuoteBatch(batch, signal));
       }
-    }
-    return result;
-  }) as Promise<Record<string, KiteQuote>>;
+
+      return result;
+    },
+    "quotes",
+  ) as Promise<Record<string, KiteQuote>>;
 }
 
 export async function getHistorical(
@@ -217,26 +238,30 @@ export async function getInstrumentsCsv(
     throw new KiteApiError("notLoggedIn", "instruments", false);
   }
   const key = `instruments:${session.accessToken}:${exchange}`;
-  return sharedCall(key, o?.signal, async (signal) =>
-    executeRequest(
-      "instruments",
-      `/instruments/${encodeURIComponent(exchange)}`,
-      generalQueue,
-      signal,
-      60_000,
-      key,
-      (text) => {
-        const header = text.split(/\r?\n/u)[0]?.toLowerCase() ?? "";
-        if (
-          !header.includes("instrument_token") ||
-          !header.includes("tradingsymbol")
-        ) {
-          throw new KiteApiError("badResponse", "instruments", false);
-        }
-        return text;
-      },
-      25_000,
-    ),
+  return sharedCall(
+    key,
+    o?.signal,
+    async (signal) =>
+      executeRequest(
+        "instruments",
+        `/instruments/${encodeURIComponent(exchange)}`,
+        generalQueue,
+        signal,
+        60_000,
+        key,
+        (text) => {
+          const header = text.split(/\r?\n/u)[0]?.toLowerCase() ?? "";
+          if (
+            !header.includes("instrument_token") ||
+            !header.includes("tradingsymbol")
+          ) {
+            throw new KiteApiError("badResponse", "instruments", false);
+          }
+          return text;
+        },
+        25_000,
+      ),
+    "instruments",
   ) as Promise<string>;
 }
 
@@ -253,20 +278,32 @@ async function requestJson<T, R>(
     throw new KiteApiError("notLoggedIn", endpoint, false);
   }
   const key = `${endpoint}:${session.accessToken}:${path}`;
-  return sharedCall(key, signal, async (sharedSignal) =>
-    executeRequest(endpoint, path, queue, sharedSignal, 15_000, key, (text) => {
-      let json: unknown;
-      try {
-        json = JSON.parse(text);
-      } catch {
-        throw new KiteApiError("badResponse", endpoint, false);
-      }
-      const parsed = schema.safeParse(json);
-      if (!parsed.success) {
-        throw new KiteApiError("badResponse", endpoint, false);
-      }
-      return transform(parsed.data);
-    }),
+  return sharedCall(
+    key,
+    signal,
+    async (sharedSignal) =>
+      executeRequest(
+        endpoint,
+        path,
+        queue,
+        sharedSignal,
+        15_000,
+        key,
+        (text) => {
+          let json: unknown;
+          try {
+            json = JSON.parse(text);
+          } catch {
+            throw new KiteApiError("badResponse", endpoint, false);
+          }
+          const parsed = schema.safeParse(json);
+          if (!parsed.success) {
+            throw new KiteApiError("badResponse", endpoint, false);
+          }
+          return transform(parsed.data);
+        },
+      ),
+    endpoint,
   ) as Promise<R>;
 }
 
@@ -283,62 +320,95 @@ async function fetchQuoteBatch(
     .join("&");
   const path = `/quote?${params}`;
   const key = `quote-batch:${session.accessToken}:${instruments.join(",")}`;
-  return sharedCall(key, signal, async (sharedSignal) =>
-    executeRequest(
-      "quotes",
-      path,
-      quoteQueue,
-      sharedSignal,
-      15_000,
-      key,
-      (text) => {
-        let json: unknown;
-        try {
-          json = JSON.parse(text);
-        } catch {
-          throw new KiteApiError("badResponse", "quotes", false);
-        }
-        const parsed = quotesSchema.safeParse(json);
-        if (!parsed.success) {
-          throw new KiteApiError("badResponse", "quotes", false);
-        }
-        return Object.fromEntries(
-          Object.entries(parsed.data.data).map(([instrument, quote]) => [
-            instrument,
-            {
-              ...(quote.instrument_token !== undefined
-                ? { instrumentToken: quote.instrument_token }
-                : {}),
-              lastPrice: quote.last_price,
-              ...(quote.change !== undefined ? { change: quote.change } : {}),
-              ...(quote.timestamp !== undefined
-                ? { timestamp: quote.timestamp }
-                : {}),
-              ...(quote.ohlc
-                ? {
-                    ohlc: {
-                      open: quote.ohlc.open,
-                      high: quote.ohlc.high,
-                      low: quote.ohlc.low,
-                      close: quote.ohlc.close,
-                    },
-                  }
-                : {}),
-              ...(quote.depth
-                ? {
-                    depth: {
-                      ...(quote.depth.buy ? { buy: quote.depth.buy } : {}),
-                      ...(quote.depth.sell ? { sell: quote.depth.sell } : {}),
-                    },
-                  }
-                : {}),
-              ...(quote.volume !== undefined ? { volume: quote.volume } : {}),
-              ...(quote.oi !== undefined ? { oi: quote.oi } : {}),
-            },
-          ]),
-        );
-      },
-    ),
+  return sharedCall(
+    key,
+    signal,
+    async (sharedSignal) =>
+      executeRequest(
+        "quotes",
+        path,
+        quoteQueue,
+        sharedSignal,
+        15_000,
+        key,
+        (text) => {
+          let json: unknown;
+          try {
+            json = JSON.parse(text);
+          } catch {
+            throw new KiteApiError("badResponse", "quotes", false);
+          }
+          const parsed = quotesSchema.safeParse(json);
+          if (!parsed.success) {
+            throw new KiteApiError("badResponse", "quotes", false);
+          }
+          return Object.fromEntries(
+            Object.entries(parsed.data.data).map(([instrument, quote]) => [
+              instrument,
+              {
+                ...(quote.instrument_token !== undefined
+                  ? { instrumentToken: quote.instrument_token }
+                  : {}),
+                lastPrice: quote.last_price,
+                ...(quote.net_change !== undefined
+                  ? { netChange: quote.net_change }
+                  : {}),
+                ...(quote.timestamp !== undefined
+                  ? { timestamp: quote.timestamp }
+                  : {}),
+                ...(quote.ohlc
+                  ? {
+                      ohlc: {
+                        open: quote.ohlc.open,
+                        high: quote.ohlc.high,
+                        low: quote.ohlc.low,
+                        close: quote.ohlc.close,
+                      },
+                    }
+                  : {}),
+                ...(quote.depth
+                  ? {
+                      depth: {
+                        ...(quote.depth.buy ? { buy: quote.depth.buy } : {}),
+                        ...(quote.depth.sell ? { sell: quote.depth.sell } : {}),
+                      },
+                    }
+                  : {}),
+                ...(quote.volume !== undefined ? { volume: quote.volume } : {}),
+                ...(quote.oi !== undefined ? { oi: quote.oi } : {}),
+                ...(quote.last_trade_time !== undefined
+                  ? { lastTradeTime: quote.last_trade_time }
+                  : {}),
+                ...(quote.last_quantity !== undefined
+                  ? { lastQuantity: quote.last_quantity }
+                  : {}),
+                ...(quote.average_price !== undefined
+                  ? { averagePrice: quote.average_price }
+                  : {}),
+                ...(quote.buy_quantity !== undefined
+                  ? { buyQuantity: quote.buy_quantity }
+                  : {}),
+                ...(quote.sell_quantity !== undefined
+                  ? { sellQuantity: quote.sell_quantity }
+                  : {}),
+                ...(quote.oi_day_high !== undefined
+                  ? { oiDayHigh: quote.oi_day_high }
+                  : {}),
+                ...(quote.oi_day_low !== undefined
+                  ? { oiDayLow: quote.oi_day_low }
+                  : {}),
+                ...(quote.lower_circuit_limit !== undefined
+                  ? { lowerCircuitLimit: quote.lower_circuit_limit }
+                  : {}),
+                ...(quote.upper_circuit_limit !== undefined
+                  ? { upperCircuitLimit: quote.upper_circuit_limit }
+                  : {}),
+              },
+            ]),
+          );
+        },
+      ),
+    "quotes",
   ) as Promise<Record<string, KiteQuote>>;
 }
 
@@ -365,71 +435,76 @@ async function executeRequest<T>(
   while (tries < 3) {
     tries += 1;
     try {
-      const result = await queue.execute(signal, async () => {
-        const response = await apiRequest(
-          path,
-          session.apiKey,
-          session.accessToken,
-          endpoint,
-          timeout,
-          signal,
-          headerTimeout,
-        );
-        if (response.status === 429) {
-          const retryAfter = parseRetryAfter(
-            response.headers.get("Retry-After"),
+      const result = await queue.execute(
+        signal,
+        async () => {
+          const response = await apiRequest(
+            path,
+            session.apiKey,
+            session.accessToken,
+            endpoint,
+            timeout,
+            signal,
+            headerTimeout,
           );
-          if (retryAfter && retryAfter > 20_000) {
-            queue.pauseUntil(Date.now() + retryAfter);
-            throw new KiteApiError("rateLimited", endpoint, false, 429);
-          }
-          queue.pauseUntil(Date.now() + (retryAfter ?? 1_000));
-          throw new KiteApiError("rateLimited", endpoint, true, 429);
-        }
-        if ([502, 503, 504].includes(response.status)) {
-          throw new KiteApiError("kiteDown", endpoint, true, response.status);
-        }
-        if (!response.ok) {
-          const json = parseJson(response.text);
-          const errorType =
-            json && typeof json === "object" && "error_type" in json
-              ? json.error_type
-              : undefined;
-          if (errorType === "TokenException") {
-            await endSessionIfToken(session.accessToken);
-            expireSession(session.accessToken, currentKey);
-            throw new KiteApiError(
-              "tokenExpired",
-              endpoint,
-              false,
-              response.status,
+          if (response.status === 429) {
+            const retryAfter = parseRetryAfter(
+              response.headers.get("Retry-After"),
             );
+            if (retryAfter && retryAfter > 20_000) {
+              queue.pauseUntil(Date.now() + retryAfter);
+              throw new KiteApiError("rateLimited", endpoint, false, 429);
+            }
+            const delay = retryAfter ?? retryDelay + Math.random() * 150;
+            queue.pauseUntil(Date.now() + delay);
+            throw new KiteApiError("rateLimited", endpoint, true, 429);
           }
-          // Confirm the real PermissionException name with a real account.
-          if (errorType === "PermissionException") {
-            await addPermissionBlock(endpoint, session.createdAt);
-            throw new KiteApiError(
-              "permissionMissing",
-              endpoint,
-              false,
-              response.status,
-            );
+          if ([502, 503, 504].includes(response.status)) {
+            throw new KiteApiError("kiteDown", endpoint, true, response.status);
           }
-          if (response.status >= 400 && response.status < 500) {
-            throw new KiteApiError(
-              "badRequest",
-              endpoint,
-              false,
-              response.status,
-            );
+          if (!response.ok) {
+            const json = parseJson(response.text);
+            const errorType =
+              json && typeof json === "object" && "error_type" in json
+                ? json.error_type
+                : undefined;
+            if (errorType === "TokenException") {
+              await endSessionIfToken(session.accessToken);
+              expireSession(session.accessToken, currentKey);
+              throw new KiteApiError(
+                "tokenExpired",
+                endpoint,
+                false,
+                response.status,
+              );
+            }
+            // Confirm the real PermissionException name with a real account.
+            if (errorType === "PermissionException") {
+              await addPermissionBlock(endpoint, session.createdAt);
+              throw new KiteApiError(
+                "permissionMissing",
+                endpoint,
+                false,
+                response.status,
+              );
+            }
+            if (response.status >= 400 && response.status < 500) {
+              throw new KiteApiError(
+                "badRequest",
+                endpoint,
+                false,
+                response.status,
+              );
+            }
+            if (response.status === 500) {
+              throw new KiteApiError("unknown", endpoint, false, 500);
+            }
+            throw new KiteApiError("unknown", endpoint, false, response.status);
           }
-          if (response.status === 500) {
-            throw new KiteApiError("unknown", endpoint, false, 500);
-          }
-          throw new KiteApiError("unknown", endpoint, false, response.status);
-        }
-        return transform(response.text);
-      });
+          return transform(response.text);
+        },
+        endpoint,
+      );
       return result;
     } catch (error) {
       if (!(error instanceof KiteApiError) || !error.retryable || tries >= 3) {
@@ -439,7 +514,7 @@ async function executeRequest<T>(
         error.code === "rateLimited" && error.status === 429
           ? 0
           : retryDelay + Math.random() * 150;
-      await sleep(wait, signal);
+      await sleep(wait, signal, endpoint);
       retryDelay *= 2;
     }
   }
@@ -478,14 +553,25 @@ async function sharedCall<T>(
   key: string,
   signal: AbortSignal | undefined,
   fn: (signal: AbortSignal) => Promise<T>,
+  endpoint = "shared",
 ): Promise<T> {
   if (signal?.aborted) {
-    throw new KiteApiError("cancelled", "shared", false);
+    throw new KiteApiError("cancelled", endpoint, false);
   }
   let entry = shared.get(key);
   if (!entry) {
     const controller = new AbortController();
-    const promise = fn(controller.signal);
+    const token = key.split(":")[1] ?? "";
+    const promise = fn(controller.signal).catch((error: unknown) => {
+      if (
+        expiredTokens.has(token) &&
+        error instanceof KiteApiError &&
+        error.code === "cancelled"
+      ) {
+        throw new KiteApiError("tokenExpired", endpoint, false);
+      }
+      throw error;
+    });
     entry = {
       promise,
       controller,
@@ -502,33 +588,82 @@ async function sharedCall<T>(
   }
   entry.callers += 1;
   if (!signal) {
-    return entry.promise as Promise<T>;
+    return (entry.promise as Promise<T>).finally(() => {
+      entry!.callers -= 1;
+    });
   }
   const cancel = () => {
     entry!.cancelled += 1;
     if (entry!.cancelled === entry!.callers) {
       entry!.controller.abort();
+      if (shared.get(key) === entry) {
+        shared.delete(key);
+      }
     }
   };
+  let rejectRace: (reason: unknown) => void = () => undefined;
+  const raceAbort = () =>
+    rejectRace(new KiteApiError("cancelled", endpoint, false));
   signal.addEventListener("abort", cancel, { once: true });
-  return Promise.race([
+  const result = Promise.race([
     entry.promise as Promise<T>,
-    new Promise<never>((_resolve, reject) =>
-      signal.addEventListener(
-        "abort",
-        () => reject(new KiteApiError("cancelled", "shared", false)),
-        { once: true },
-      ),
-    ),
+    new Promise<never>((_resolve, reject) => {
+      rejectRace = reject;
+      signal.addEventListener("abort", raceAbort, { once: true });
+    }),
   ]);
+  return result.finally(() => {
+    signal.removeEventListener("abort", cancel);
+    signal.removeEventListener("abort", raceAbort);
+    if (!signal.aborted) {
+      entry!.callers -= 1;
+    }
+  });
 }
 
 function expireSession(token: string, currentKey: string): void {
+  expiredTokens.add(token);
   for (const [key, entry] of shared.entries()) {
     if (key.includes(`:${token}:`) && key !== currentKey) {
       entry.controller.abort();
     }
   }
+}
+
+type PositionData = z.infer<typeof positionsSchema>["data"]["net"][number];
+
+function toPosition(position: PositionData): KitePosition {
+  return {
+    tradingSymbol: position.tradingsymbol,
+    exchange: position.exchange,
+    product: position.product,
+    instrumentToken: position.instrument_token,
+    quantity: position.quantity,
+    overnightQuantity: position.overnight_quantity,
+    multiplier: position.multiplier,
+    averagePrice: position.average_price,
+    closePrice: position.close_price,
+    lastPrice: position.last_price,
+    value: position.value,
+    pnl: position.pnl,
+    m2m: position.m2m,
+    unrealised: position.unrealised,
+    realised: position.realised,
+    buyQuantity: position.buy_quantity,
+    buyPrice: position.buy_price,
+    buyValue: position.buy_value,
+    buyM2m: position.buy_m2m,
+    sellQuantity: position.sell_quantity,
+    sellPrice: position.sell_price,
+    sellValue: position.sell_value,
+    sellM2m: position.sell_m2m,
+    dayBuyQuantity: position.day_buy_quantity,
+    dayBuyPrice: position.day_buy_price,
+    dayBuyValue: position.day_buy_value,
+    daySellQuantity: position.day_sell_quantity,
+    daySellPrice: position.day_sell_price,
+    daySellValue: position.day_sell_value,
+  };
 }
 
 async function readPermissionBlocks(createdAt: number): Promise<Set<string>> {
@@ -567,12 +702,16 @@ async function addPermissionBlock(
   });
 }
 
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+function sleep(
+  ms: number,
+  signal?: AbortSignal,
+  endpoint = "retry",
+): Promise<void> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(resolve, ms);
     const abort = () => {
       clearTimeout(timer);
-      reject(new KiteApiError("cancelled", "retry", false));
+      reject(new KiteApiError("cancelled", endpoint, false));
     };
     signal?.addEventListener("abort", abort, { once: true });
   });
