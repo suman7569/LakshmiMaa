@@ -139,6 +139,9 @@ async function fetchWithTimeout(
   signal?: AbortSignal,
   headerTimeout?: number,
 ): Promise<TransportResult> {
+  if (signal?.aborted) {
+    throw new KiteApiError("cancelled", endpoint, false);
+  }
   const controller = new AbortController();
   let headerTimedOut = false;
   let totalTimedOut = false;
@@ -154,6 +157,7 @@ async function fetchWithTimeout(
   signal?.addEventListener("abort", abortFromCaller, { once: true });
   try {
     const response = await fetch(url, { ...init, signal: controller.signal });
+    clearTimeout(headerTimer);
     const text = await response.text();
     return {
       status: response.status,

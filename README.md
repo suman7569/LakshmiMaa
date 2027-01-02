@@ -11,6 +11,14 @@ Vite, Vitest, ESLint, and Prettier.
 
 The development script is `vite build --watch`; it never starts the Vite dev
 server because extension pages and the service worker are loaded from `dist/`.
+`npm run dev` uses production mode, so it does not expose `kiteDebug`.
+To build a development-mode bundle with `kiteDebug`, run:
+
+```sh
+npx vite build --mode development
+```
+
+Then reload the extension. Keep `kiteDebug` out of the production build.
 
 ## Scripts
 
@@ -98,12 +106,15 @@ const profile = await getProfile();
 
 The client exports `getProfile`, `getPositions`, `getQuotes`,
 `getHistorical`, and `getInstrumentsCsv`. Add a read-only endpoint by adding a
-fixed path and public function in `client.ts`, a Zod schema in `schemas.ts`,
-and a low-level request in `transport.ts`. Do not expose paths or methods to
-callers.
+fixed path and public function in `client.ts`, and a Zod schema in `schemas.ts`.
+The generic `apiRequest` in `transport.ts` normally needs no change. Add a
+low-level request there only when the endpoint requires a new HTTP method,
+origin, authentication shape, or timeout behavior. Do not expose paths or
+methods to callers.
 
-If Chrome stops the worker, pages must ask the worker for status again. The
-worker rebuilds status from local and session storage.
+If Chrome stops the worker, pages must request their data again. A page that
+needs status must ask the worker for status again; the worker rebuilds status
+from local and session storage.
 
 ## Common problems
 

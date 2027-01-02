@@ -12,6 +12,70 @@ const localGet = vi.fn(async (key: string) =>
 const localSet = vi.fn(async (items: Record<string, unknown>) => {
   Object.assign(localStorage, items);
 });
+
+describe("Kite auth setup", () => {
+  it("late old-token end keeps a new session", async () => {
+    localStorage.kiteSession = {
+      accessToken: "newtoken",
+      userId: "newuser",
+      createdAt: 2,
+      expiresAt: Date.now() + 60_000,
+    };
+    const auth = await import("./auth");
+    await auth.endSessionIfToken("oldtoken");
+    expect(
+      (localStorage.kiteSession as { accessToken: string }).accessToken,
+    ).toBe("newtoken");
+  });
+
+  it("expired getApiSession keeps a new login saved during status change", async () => {
+    localStorage.kiteSession = {
+      accessToken: "oldtoken",
+      userId: "olduser",
+      createdAt: 1,
+      expiresAt: Date.now() - 1,
+    };
+    sessionSet.mockImplementationOnce(
+      async (items: Record<string, unknown>) => {
+        Object.assign(sessionStorage, items);
+        localStorage.kiteSession = {
+          accessToken: "newtoken",
+          userId: "newuser",
+          createdAt: 2,
+          expiresAt: Date.now() + 60_000,
+        };
+      },
+    );
+    const auth = await import("./auth");
+    await expect(auth.getApiSession("profile")).rejects.toMatchObject({
+      code: "tokenExpired",
+    });
+    expect(
+      (localStorage.kiteSession as { accessToken: string }).accessToken,
+    ).toBe("newtoken");
+  });
+
+  it("five parallel expired calls cause one status change", async () => {
+    localStorage.kiteSession = {
+      accessToken: "oldtoken",
+      userId: "olduser",
+      createdAt: 1,
+      expiresAt: Date.now() - 1,
+    };
+    const auth = await import("./auth");
+    await Promise.all(
+      Array.from({ length: 5 }, () =>
+        auth.getApiSession("profile").catch(() => undefined),
+      ),
+    );
+    expect(
+      sessionSet.mock.calls.filter(
+        ([items]) =>
+          (items as Record<string, unknown>).kiteStatus !== undefined,
+      ),
+    ).toHaveLength(1);
+  });
+});
 const localRemove = vi.fn(async (key: string | string[]) => {
   for (const item of Array.isArray(key) ? key : [key]) {
     delete localStorage[item];
@@ -186,6 +250,7 @@ describe("Kite auth", () => {
     await expect(client.getProfile()).rejects.toMatchObject({
       code: "tokenExpired",
     });
+
     expect(fetchMock).not.toHaveBeenCalled();
     expect(localStorage.kiteSession).toBeUndefined();
     expect(sessionStorage.kiteStatus).toEqual({

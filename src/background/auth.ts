@@ -200,7 +200,7 @@ export async function getApiSession(endpoint = "session"): Promise<{
     return null;
   }
   if (session.expiresAt <= Date.now()) {
-    await markSessionExpired();
+    await endSessionIfToken(session.accessToken);
     throw new KiteApiError("tokenExpired", endpoint, false);
   }
   return {
@@ -216,8 +216,12 @@ export function endSessionIfToken(token: string): Promise<void> {
     if (session?.accessToken !== token) {
       return;
     }
-    await chrome.storage.local.remove("kiteSession");
     await setStatus({ state: "loginNeeded", expired: true });
+    const latest = await readSession();
+    if (latest?.accessToken !== token) {
+      return;
+    }
+    await chrome.storage.local.remove("kiteSession");
   });
 }
 
