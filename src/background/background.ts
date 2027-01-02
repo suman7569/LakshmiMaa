@@ -1,6 +1,8 @@
 import type { AppRequest, AppResponse } from "../shared/types";
 import * as kiteClient from "./kite/client";
 import * as instruments from "./instruments";
+import * as stream from "./stream";
+import { logoutStarted, sessionChanged } from "./stream/manager";
 import {
   discardExchange,
   getStatus,
@@ -59,9 +61,11 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
     discardExchange();
     void chrome.storage.session.remove("pendingLogin");
     void getStatus();
+    sessionChanged();
   }
   if (areaName === "local" && "kiteSession" in changes) {
     void getStatus();
+    sessionChanged();
   }
 });
 
@@ -69,6 +73,7 @@ if (import.meta.env.MODE === "development") {
   const debugGlobal = globalThis as typeof globalThis & {
     kiteDebug?: typeof kiteClient;
     instrumentsDebug?: typeof instruments;
+    streamDebug?: typeof stream;
   };
   debugGlobal.kiteDebug = {
     getProfile: kiteClient.getProfile,
@@ -78,6 +83,7 @@ if (import.meta.env.MODE === "development") {
     getInstrumentsCsv: kiteClient.getInstrumentsCsv,
   };
   debugGlobal.instrumentsDebug = instruments;
+  debugGlobal.streamDebug = stream;
 }
 
 function isPing(message: unknown): message is AppRequest {
@@ -106,6 +112,7 @@ async function handleRequest(message: AppRequest): Promise<AppResponse> {
     return { type: "KITE_ACTION_DONE" };
   }
   if (message.type === "KITE_LOGOUT") {
+    logoutStarted();
     await logout();
     return { type: "KITE_ACTION_DONE" };
   }

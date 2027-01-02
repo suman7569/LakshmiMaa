@@ -9,6 +9,8 @@ export type ParseResult = {
 
 // The packet count is a two-byte big-endian Uint16. Confirm this with a real packet.
 const PACKET_COUNT_BYTES = 2;
+// The byte order is big-endian. Confirm this with a real packet.
+const LITTLE_ENDIAN = false;
 const LENGTH_BYTES = 2;
 const SUPPORTED_NORMAL = new Set([1, 2, 4, 5]);
 const INDEX_SEGMENT = 9;
@@ -33,14 +35,14 @@ export function parseMessage(
       return result;
     }
     const view = new DataView(buffer);
-    const count = view.getUint16(0, false);
+    const count = view.getUint16(0, LITTLE_ENDIAN);
     let offset = PACKET_COUNT_BYTES;
     for (let packetIndex = 0; packetIndex < count; packetIndex += 1) {
       if (offset + LENGTH_BYTES > buffer.byteLength) {
         result.bad += 1;
         break;
       }
-      const length = view.getUint16(offset, false);
+      const length = view.getUint16(offset, LITTLE_ENDIAN);
       offset += LENGTH_BYTES;
       if (offset + length > buffer.byteLength) {
         result.bad += 1;
@@ -85,7 +87,7 @@ function parsePacket(
     return { ignored: 0, bad: 1 };
   }
   const view = new DataView(buffer);
-  const token = view.getUint32(0, false);
+  const token = view.getUint32(0, LITTLE_ENDIAN);
   const segment = token & 0xff;
   if (!SUPPORTED_NORMAL.has(segment) && segment !== INDEX_SEGMENT) {
     return { ignored: 1, bad: 0 };
@@ -95,7 +97,7 @@ function parsePacket(
       return {
         tick: {
           token,
-          ltp: view.getInt32(4, false) / 100,
+          ltp: view.getInt32(4, LITTLE_ENDIAN) / 100,
           receivedAt,
         },
         ignored: 0,
@@ -107,15 +109,15 @@ function parsePacket(
     }
     const tick: Tick = {
       token,
-      ltp: view.getInt32(4, false) / 100,
+      ltp: view.getInt32(4, LITTLE_ENDIAN) / 100,
       receivedAt,
-      high: view.getInt32(8, false) / 100,
-      low: view.getInt32(12, false) / 100,
-      open: view.getInt32(16, false) / 100,
-      close: view.getInt32(20, false) / 100,
+      high: view.getInt32(8, LITTLE_ENDIAN) / 100,
+      low: view.getInt32(12, LITTLE_ENDIAN) / 100,
+      open: view.getInt32(16, LITTLE_ENDIAN) / 100,
+      close: view.getInt32(20, LITTLE_ENDIAN) / 100,
     };
     if (buffer.byteLength === 32) {
-      const exchangeTime = view.getUint32(28, false);
+      const exchangeTime = view.getUint32(28, LITTLE_ENDIAN);
       if (exchangeTime !== 0) {
         tick.exchangeTime = exchangeTime * 1000;
       }
@@ -126,7 +128,7 @@ function parsePacket(
     return {
       tick: {
         token,
-        ltp: view.getInt32(4, false) / 100,
+        ltp: view.getInt32(4, LITTLE_ENDIAN) / 100,
         receivedAt,
       },
       ignored: 0,
@@ -138,22 +140,22 @@ function parsePacket(
   }
   const tick: Tick = {
     token,
-    ltp: view.getInt32(4, false) / 100,
+    ltp: view.getInt32(4, LITTLE_ENDIAN) / 100,
     receivedAt,
-    lastQuantity: view.getUint32(8, false),
-    averagePrice: view.getInt32(12, false) / 100,
-    volume: view.getUint32(16, false),
-    buyQuantity: view.getUint32(20, false),
-    sellQuantity: view.getUint32(24, false),
-    open: view.getInt32(28, false) / 100,
-    high: view.getInt32(32, false) / 100,
-    low: view.getInt32(36, false) / 100,
-    close: view.getInt32(40, false) / 100,
+    lastQuantity: view.getUint32(8, LITTLE_ENDIAN),
+    averagePrice: view.getInt32(12, LITTLE_ENDIAN) / 100,
+    volume: view.getUint32(16, LITTLE_ENDIAN),
+    buyQuantity: view.getUint32(20, LITTLE_ENDIAN),
+    sellQuantity: view.getUint32(24, LITTLE_ENDIAN),
+    open: view.getInt32(28, LITTLE_ENDIAN) / 100,
+    high: view.getInt32(32, LITTLE_ENDIAN) / 100,
+    low: view.getInt32(36, LITTLE_ENDIAN) / 100,
+    close: view.getInt32(40, LITTLE_ENDIAN) / 100,
   };
   if (buffer.byteLength === 184) {
-    const lastTradeTime = view.getUint32(44, false);
-    const oi = view.getUint32(48, false);
-    const exchangeTime = view.getUint32(60, false);
+    const lastTradeTime = view.getUint32(44, LITTLE_ENDIAN);
+    const oi = view.getUint32(48, LITTLE_ENDIAN);
+    const exchangeTime = view.getUint32(60, LITTLE_ENDIAN);
     if (lastTradeTime !== 0) {
       tick.lastTradeTime = lastTradeTime * 1000;
     }
@@ -166,9 +168,9 @@ function parsePacket(
     for (let row = 0; row < 10; row += 1) {
       const offset = 64 + row * 12;
       const depth: DepthRow = {
-        quantity: view.getUint32(offset, false),
-        price: view.getInt32(offset + 4, false) / 100,
-        orders: view.getUint16(offset + 8, false),
+        quantity: view.getUint32(offset, LITTLE_ENDIAN),
+        price: view.getInt32(offset + 4, LITTLE_ENDIAN) / 100,
+        orders: view.getUint16(offset + 8, LITTLE_ENDIAN),
       };
       if (row < 5) {
         buy.push(depth);

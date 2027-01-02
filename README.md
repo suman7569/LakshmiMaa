@@ -116,6 +116,42 @@ If Chrome stops the worker, pages must request their data again. A page that
 needs status must ask the worker for status again; the worker rebuilds status
 from local and session storage.
 
+## Live prices
+
+The background stream joins owners and modes. Each owner supplies a full
+token/mode list; an empty list removes that owner. A token listed twice by one
+owner uses its higher mode. Across owners, the highest mode wins:
+`ltp < quote < full`.
+
+Stream statuses are `idle`, `connecting`, `live`, `reconnecting`,
+`loginNeeded`, and `error`. `idle` means no subscriptions or no socket.
+`connecting` is an attempt that has not received a message. `live` means the
+first message of any kind arrived. `reconnecting` is a retry wait.
+`loginNeeded` means the session is missing/expired or Kite rejected the
+session. `error` is shown after five failed connections when the last profile
+check succeeded, while retries continue every 30 seconds.
+
+Retries wait 1, 2, 4, 8, 16, then 30 seconds, multiplied by a random 0.9 to
+1.0. Failed connection waits count from attempt start; live-loss waits count
+from loss. The waits reset after 30 stable live seconds. Every two failed
+connections, `getProfile()` runs beside retries. Login failure stops retries
+until the session changes.
+
+`getLatest(token)` returns the merged latest tick for a token. It keeps
+previous fields such as OI and depth when a later LTP packet does not contain
+them. `onTicks(callback)` receives each parsed tick batch as it arrives.
+`getLatest` is for a current snapshot; `onTicks` is for live batches.
+
+Instrument tokens are file-specific. After a new instrument file is loaded,
+look up the token again by `EXCHANGE:SYMBOL`; do not store a token as a
+permanent ID.
+
+Development recordings are created through `streamDebug.startRecording()`.
+Call `stopRecording(name)` to save, `listRecordings()` to list,
+`exportRecording(name)` for JSON text, and `importRecording(name, text)` to
+load one. `startReplay(name, { speed })` uses the same parser and callbacks;
+speed 1 keeps original gaps, speed 0 sends every frame without waiting.
+
 ## Instrument lists and option chains
 
 The background worker turns Kite's daily instrument CSV files into local

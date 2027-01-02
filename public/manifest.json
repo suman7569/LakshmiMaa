@@ -1,5 +1,6 @@
 {
   "manifest_version": 3,
+  "minimum_chrome_version": "116",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxhZ+ViMCL66AN/zD8Hi+guT2G6irULeA9xidWS/Ly8bbnfjwDjsHzvVf+Q/VjkYROmUsO7Jk59cnZ/sGn4oHIVQn8/2cuhtwl24E5VnxyOBm2pZopj+3VNKaXraTt/63Bi0zPs0fA/ZaPjT4AvT5CpQ1404/5zBwsPRDcI7gtZi1+iG6/guN3JjdU9jRfmTd+AnNWUsscXHmDIcryi27B6XSjVIX46Rd888C0f+tm7AhbzPYb+xR1Q8Zfa7OGiMRkzuvR/Mh52OWBjuZLdfN4/yKGdFA1IyYR6W21OMWW/3yz3S3GycGUwqVcKcdtCqPdVA3sPwhRl8LdI/3iEK7kQIDAQAB",
   "name": "LakshmiMaa",
   "description": "Private share market extension foundation.",

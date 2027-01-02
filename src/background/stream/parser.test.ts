@@ -88,6 +88,7 @@ describe("Kite WebSocket packet parser", () => {
     const source = readFileSync("src/background/stream/parser.ts", "utf8");
     expect(source).toContain("new DataView");
     expect(source).toContain("PACKET_COUNT_BYTES = 2");
+    expect(source).toContain("LITTLE_ENDIAN = false");
     expect(source).toContain("Confirm this with a real packet");
     expect(source).not.toMatch(/console\.|process\.stdout/u);
   });
